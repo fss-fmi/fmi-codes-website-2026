@@ -2,7 +2,8 @@
 # Renders kube-prometheus-stack with the kps HelmRelease's values, applies its postRenderer
 # patches the way Flux does, and checks that monitoring can read no Secret outside its own
 # namespace (ADR-021). `helm template` alone skips the postRenderer, so a chart bump that moves
-# the operator's rules would pass it. Needs Docker and network; CI runs this same script.
+# the operator's rules would pass it. A second render with the chart's default collectors checks
+# the HelmRelease's list against them. Needs Docker and network; CI runs this same script.
 set -euo pipefail
 
 YQ_IMAGE="mikefarah/yq:4.45.1"
@@ -26,9 +27,10 @@ hr() {
   docker run --rm -v "$(host_path "$obs_dir"):/obs:ro" "$YQ_IMAGE" \
     "select(.kind == \"HelmRelease\" and .metadata.name == \"kps\") | $1" /obs/helmrelease.yaml
 }
-out() {
-  docker run --rm -v "$(host_path "$work"):/work:ro" "$YQ_IMAGE" "$1" /work/out.yaml
+query() {
+  docker run --rm -v "$(host_path "$work"):/work:ro" "$YQ_IMAGE" "$2" "/work/$1"
 }
+out() { query out.yaml "$1"; }
 
 fail=0
 check() {
@@ -52,6 +54,9 @@ namespace="$(hr '.spec.targetNamespace')"
   || { echo "could not read the chart from $obs_dir/helmrelease.yaml" >&2; exit 1; }
 
 hr '.spec.values' > "$work/values.yaml"
+# Without our collector list and without the postRenderer, the chart's defaults: what the list
+# is checked against, and what proves the Secret check finds the readers it must.
+hr '.spec.values | del(.["kube-state-metrics"].collectors)' > "$work/defaults-values.yaml"
 # yq would build an object from the HelmRepository document too (an empty one, which kustomize
 # reads first), so only the patch list comes from yq.
 {
@@ -67,6 +72,9 @@ docker run --rm -v "$(host_path "$work"):/work:ro" --entrypoint helm "$HELM_IMAG
   --namespace "$namespace" -f /work/values.yaml > "$work/rendered.yaml"
 docker run --rm -v "$(host_path "$work"):/work:ro" "$KUBECTL_IMAGE" \
   kustomize /work > "$work/out.yaml"
+docker run --rm -v "$(host_path "$work"):/work:ro" --entrypoint helm "$HELM_IMAGE" \
+  template "$release" "$chart" --repo "$repo_url" --version "$version" \
+  --namespace "$namespace" -f /work/defaults-values.yaml > "$work/defaults.yaml"
 
 # Every check below that looks for nothing would pass on an empty render.
 objects() { grep -c '^kind: ' "$1" || true; }
@@ -90,11 +98,37 @@ cluster_roles="$(out 'select(.kind == "ClusterRole") | .metadata.name')"
 check "the operator's ClusterRole is rendered" \
   "$(grep -qx "$release-operator" <<< "$cluster_roles" || echo "ClusterRole $release-operator not found")"
 
-secret_readers="$(out 'select(.kind == "ClusterRole") | select((.rules // [])[] | ((.apiGroups // [])[] | . == "" or . == "*") and ((.resources // [])[] | . == "secrets" or . == "*")) | .metadata.name')"
+secret_readers_query='select(.kind == "ClusterRole") | select((.rules // [])[] | ((.apiGroups // [])[] | . == "" or . == "*") and ((.resources // [])[] | . == "secrets" or . == "*")) | .metadata.name'
+chart_readers="$(query defaults.yaml "$secret_readers_query")"
+check "the Secret check finds the chart's own readers in its defaults" \
+  "$(for name in "$release-operator" "$release-kube-state-metrics"; do
+       grep -qx "$name" <<< "$chart_readers" || echo "ClusterRole $name not found among: ${chart_readers:-nothing}"
+     done)"
+
+secret_readers="$(out "$secret_readers_query")"
 check "no ClusterRole grants secrets" "$secret_readers"
 
 grafana_cluster="$(out 'select((.kind == "ClusterRole" or .kind == "ClusterRoleBinding") and (.metadata.name | test("grafana"))) | .kind + "/" + .metadata.name')"
 check "no Grafana ClusterRole or ClusterRoleBinding" "$grafana_cluster"
+
+grafana_roles="$(out 'select(.kind == "Role" and (.metadata.name | test("grafana"))) | .metadata.name')"
+check "the chart renders no Grafana Role" "$grafana_roles"
+
+# Named here, not read from the values: the RoleBinding is rendered from that same value.
+grafana_binding="$(out 'select(.kind == "RoleBinding" and .metadata.name == "'"$release"'-grafana") | .metadata.namespace + " " + .roleRef.kind + "/" + .roleRef.name')"
+check "Grafana binds kps-grafana-sidecar in $namespace" \
+  "$(expect "$grafana_binding" "$namespace Role/kps-grafana-sidecar")"
+
+elsewhere="$(out 'select((.kind == "Role" or .kind == "RoleBinding") and .metadata.namespace != "'"$namespace"'") | .kind + "/" + .metadata.name + " in " + (.metadata.namespace // "no namespace")')"
+check "no Role or RoleBinding outside $namespace" "$elsewhere"
+
+chart_resources="$(query defaults.yaml 'select(.kind == "Deployment" and .metadata.name == "'"$release"'-kube-state-metrics") | .spec.template.spec.containers[].args[] | select(test("^--resources="))')"
+chart_collectors="$(sed 's/^--resources=//' <<< "$chart_resources" | tr ',' '\n' | { grep -vx secrets || true; } | sort)"
+our_collectors="$(hr '.spec.values["kube-state-metrics"].collectors[]' | sort)"
+check "kube-state-metrics collects the chart's defaults except secrets" \
+  "$(if [ -z "$chart_resources" ]; then echo "no --resources on $release-kube-state-metrics in the chart's defaults"
+     else diff <(printf '%s\n' "$our_collectors") <(printf '%s\n' "$chart_collectors") \
+       | sed -n -e 's/^< /only in the HelmRelease: /p' -e 's/^> /only in the chart: /p'; fi)"
 
 ksm_resources="$(out 'select(.kind == "Deployment" and .metadata.name == "'"$release"'-kube-state-metrics") | .spec.template.spec.containers[].args[] | select(test("^--resources="))')"
 check "kube-state-metrics has a resource list without secrets" \
@@ -110,5 +144,10 @@ check "Grafana's sidecars watch only ConfigMaps" \
 
 dashboards_ns="$(out 'select(.kind == "Deployment" and .metadata.name == "'"$release"'-grafana") | .spec.template.spec.containers[] | select(.name == "grafana-sc-dashboard") | .env[] | select(.name == "NAMESPACE") | .value')"
 check "Grafana's dashboard sidecar searches only $namespace" "$(expect "$dashboards_ns" "$namespace")"
+
+# Without NAMESPACE the sidecar searches its own namespace.
+datasources_ns="$(out 'select(.kind == "Deployment" and .metadata.name == "'"$release"'-grafana") | (.spec.template.spec.containers + (.spec.template.spec.initContainers // []))[] | select(.name == "grafana-sc-datasources") | (.env // [])[] | select(.name == "NAMESPACE") | .value')"
+check "Grafana's datasource sidecar searches only $namespace" \
+  "$(if [ -n "$datasources_ns" ] && [ "$datasources_ns" != "$namespace" ]; then echo "NAMESPACE=$datasources_ns"; fi)"
 
 exit "$fail"

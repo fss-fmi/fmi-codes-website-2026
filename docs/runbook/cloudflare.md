@@ -24,7 +24,7 @@ With the Secret the script also applies the `cloudflared-serving` ConfigMap, the
 real site down; the stock warnings for the waiting pods (`KubePodNotReady`,
 `KubeDeploymentReplicasMismatch`, `KubeDeploymentRolloutStuck`) still post, titled `prod`, and
 repeat every 12 hours while that prod runs. A cluster that already holds
-the Secret from an earlier run keeps serving, gets the marker, and the script warns. One with
+the Secret from an earlier run keeps serving, gets the marker and the script warns. One with
 the marker but no Secret pages, and the script warns that it lost the Secret. The tunnel itself, its DNS
 record and the Cloudflare settings are made once ([Set up the tunnel](#set-up-the-tunnel)).
 
@@ -208,8 +208,10 @@ step 1's `cert.pem`:
 
 4. **Apply the new credentials under the real name, then merge the PR.** Until the merge, the
    running pods keep the old credentials they started with, and one that restarts reads the new
-   ones with the old tunnel ID and stays unready, which no longer matters: the bridge serves.
-   After the merge the config's generated name changes, so Flux rolls `cloudflared` onto the new
+   ones with the old tunnel ID and stays unready. The bridge serves, so visitors don't notice,
+   but `CloudflareTunnelDown` reads only `cloudflared`: if every old pod restarts in this window
+   it pages critical after 3 minutes while the site is up, and resolves once the merged rollout
+   is ready. After the merge the config's generated name changes, so Flux rolls `cloudflared` onto the new
    tunnel next to the bridge:
 
    ```bash

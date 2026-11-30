@@ -780,7 +780,8 @@ list Secrets in every namespace (kube-state-metrics only to export their names a
 - **kube-state-metrics** runs with the chart's collector list minus `secrets`, so no
   `kube_secret_*` series exist. `CloudflareTunnelDown` reads the `cloudflared-serving` marker
   ConfigMap instead ([Cloudflare Tunnel](cloudflare.md#serving-the-tunnel)). The list replaces the
-  chart's, so a collector a newer chart adds by default is not picked up.
+  chart's, so CI fails a kps bump whose default collectors differ from it (below) until the list
+  equals the new defaults minus `secrets`: add the new ones, remove the dropped ones.
 - **The operator** watches only `monitoring` (`prometheusOperator.namespaces.releaseNamespace`,
   so `--namespaces=monitoring`). The HelmRelease's `postRenderers` patch takes `secrets` out of
   its ClusterRole, and the `kps-operator-secrets` Role grants them in `monitoring` only. A
@@ -790,7 +791,12 @@ list Secrets in every namespace (kube-state-metrics only to export their names a
 
 CI's **Monitoring RBAC** job (`bash infra/k8s/scripts/test-monitoring-rbac.sh`, which also runs
 locally with Docker) renders the chart with the HelmRelease's values, applies the postRenderer
-patch the way Flux does and fails if any ClusterRole still grants `secrets`. The patch first
+patch the way Flux does and fails if any ClusterRole still grants `secrets`, any Role or
+RoleBinding lands outside `monitoring`, Grafana binds any Role but `kps-grafana-sidecar` or a
+sidecar watches Secrets or another namespace. It renders the
+chart a second time without the collector list and the patch, and fails unless that render's
+Secret readers include `kps-operator` and `kps-kube-state-metrics` (so the check can fail) and
+its default collectors minus `secrets` equal the HelmRelease's list. The patch first
 tests that rule 2 of the ClusterRole is `[configmaps, secrets]`, so a chart that moves it fails
 the upgrade, which Flux posts to Slack. A chart that renames the ClusterRole makes the patch
 match nothing, silently: the CI job and the check below catch that.
@@ -810,14 +816,7 @@ for sa in $(kubectl -n monitoring get serviceaccounts -o name | cut -d/ -f2); do
 done
 ```
 
-`can-i` exits non-zero on `no`, so don't run it under `set -e`. Then compare the new chart's
-default collectors with the HelmRelease's `kube-state-metrics.collectors`: anything new except
-`secrets` goes into the list.
-
-```bash
-helm template kps kube-prometheus-stack --repo https://prometheus-community.github.io/helm-charts \
-  --version <new version> | grep -o -- '--resources=[^"]*' | tr ',' '\n'
-```
+`can-i` exits non-zero on `no`, so don't run it under `set -e`.
 
 `install.remediation.retries: -1` keeps Flux retrying a failed first install. On a fresh cluster
 Flux usually installs the chart before `deploy-observability.sh` has applied `grafana-admin`, so

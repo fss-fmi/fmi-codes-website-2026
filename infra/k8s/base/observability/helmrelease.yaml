@@ -731,8 +731,8 @@ spec:
           memory: 64Mi
     kube-state-metrics:
       # The chart's default list without secrets, so it can't list Secrets (ADR-021). A list
-      # replaces the chart's, so a collector a later chart adds isn't picked up: diff the
-      # defaults on every kps bump (runbook §7).
+      # replaces the chart's, so test-monitoring-rbac.sh fails a kps bump that changes the
+      # defaults until this list follows.
       collectors:
         - certificatesigningrequests
         - configmaps
