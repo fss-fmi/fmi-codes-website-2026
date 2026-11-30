@@ -322,27 +322,29 @@ export default function LoginPage() {
               </div>
             )}
 
-            <p
-              className="px-body-sm"
-              style={{
-                textAlign: 'center',
-                marginTop: '24px',
-                color: 'var(--px-muted-strong)',
-              }}
-            >
-              No account?{' '}
-              <Link
-                to="/registration"
+            {role === 'participant' && (
+              <p
+                className="px-body-sm"
                 style={{
-                  color: 'var(--px-teal)',
-                  textDecoration: 'underline',
-                  textUnderlineOffset: '4px',
-                  fontFamily: 'var(--px-mono)',
+                  textAlign: 'center',
+                  marginTop: '24px',
+                  color: 'var(--px-muted-strong)',
                 }}
               >
-                Register here
-              </Link>
-            </p>
+                No account?{' '}
+                <Link
+                  to="/registration"
+                  style={{
+                    color: 'var(--px-teal)',
+                    textDecoration: 'underline',
+                    textUnderlineOffset: '4px',
+                    fontFamily: 'var(--px-mono)',
+                  }}
+                >
+                  Register here
+                </Link>
+              </p>
+            )}
           </Panel>
         </div>
       </main>
