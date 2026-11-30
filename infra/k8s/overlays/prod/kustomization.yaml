@@ -11,7 +11,7 @@ patches:
 images:
 - name: fssfmi/fmi-codes-backend
   newName: fssfmi/fmi-codes-backend
-  newTag: 1785548984-ef69ba4
+  newTag: 1796055691-8a8602d
 - name: fssfmi/fmi-codes-frontend
   newName: fssfmi/fmi-codes-frontend
-  newTag: 1785548984-ef69ba4
+  newTag: 1796055691-8a8602d
