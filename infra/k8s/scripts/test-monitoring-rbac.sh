@@ -70,7 +70,9 @@ docker run --rm -v "$(host_path "$work"):/work:ro" "$KUBECTL_IMAGE" \
 
 # Every check below that looks for nothing would pass on an empty render.
 objects() { grep -c '^kind: ' "$1" || true; }
-read_back="$(out 'select(.kind != null) | .kind' | wc -l)"
+# yq puts a `---` line between results from different documents; count only the kinds.
+kinds_read="$(out 'select(.kind != null) | .kind')"
+read_back="$(grep -c '^[A-Za-z]' <<< "$kinds_read" || true)"
 echo "objects: $(objects "$work/rendered.yaml") rendered, $(objects "$work/out.yaml") after the patches, $read_back read back"
 if [ "$read_back" -lt 50 ]; then
   echo "the render came out (almost) empty; the kustomization was:" >&2
