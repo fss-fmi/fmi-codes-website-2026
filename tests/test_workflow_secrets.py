@@ -221,8 +221,12 @@ class TestFluxBumpSignal:
         assert triggers(text) == ["workflow_run"]
         assert watched_workflows(text) == [workflow_name(read(FLUX_SIGNAL))]
         assert on_list(text, "branches") == [flux_bump_gate.BRANCH]
-        assert "    if: github.event.workflow_run.event == 'push'" in text.splitlines()
-        assert environment(jobs(text)["open-pr"]) == {"name": "bot-app", "deployment": "false"}
+        assert on_list(text, "types") == ["completed"]
+        job = jobs(text)["open-pr"]
+        assert "    if: github.event.workflow_run.event == 'push'" in job
+        assert environment(job) == {"name": "bot-app", "deployment": "false"}
+        # A skipped run must not cancel a pending push run in the same group.
+        assert "  group: flux-auto-pr-${{ github.event.workflow_run.event }}" in text.splitlines()
 
     def test_ci_alerts_watches_the_gate_not_the_signal(self):
         watched = watched_workflows(read(CI_ALERTS))

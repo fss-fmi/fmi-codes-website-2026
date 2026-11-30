@@ -585,13 +585,16 @@ undo it. The
 gate only touches a PR from this repo's own `flux-image-updates` branch: `gh pr list --head`
 matches the branch name alone, so a fork's PR from a branch of the same name is skipped.
 
-**Known gap (accepted 2026-11-09): a failed gate run can let a half bump merge.** The gate
+**Known gap (accepted 2026-11-09): a gate run that fails or never starts can let a half bump
+merge.** The gate
 protects `main` only when it runs. It takes three things at once: a bump PR is already open
 with auto-merge on (the previous release's CI hasn't finished), Flux pushes a half bump of the
 next release onto it, and the **Open PR for Flux image bump** run started by that push fails
-(a GitHub or bot token outage). Auto-merge then stays on, and the half bump merges once CI
-passes. Staging runs a mixed pair until the next scan bumps the second image a few minutes
-later, and a promote in that window would send the mixed pair to prod. When the CI alert
+(a GitHub or bot token outage) or never starts (GitHub loses the signal's `workflow_run`
+event). Auto-merge then stays on, and the half bump merges once CI passes. A gate run that
+never starts posts no alert. Staging runs a mixed pair until the next scan bumps the second
+image a few minutes later, and a promote in that window would send the mixed pair to prod.
+When the CI alert
 reports a failed gate run (it names `main` and `main`'s commit, since the gate runs from
 `main`), check the open bump PR's tags; if they differ, turn auto-merge off by hand until the
 next scan completes the release:

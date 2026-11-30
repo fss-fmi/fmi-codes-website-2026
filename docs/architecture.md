@@ -195,4 +195,4 @@ Recorded as Architecture Decision Records in `docs/adr/`:
 - The API contract is hand maintained on both sides; nothing generates or checks it.
 - `hackathon_events` exists in the schema but nothing links teams to an event.
 - `GET /api/ranking` (file-based legacy rankings) is not used by the frontend.
-- The staging bump gate only protects `main` when its run succeeds. If a run fails while a half bump sits on a bump PR that already has auto-merge on, the mixed pair can merge. Rare (it needs a GitHub or token outage at that moment) and handled by hand; see the [runbook](runbook/index.md#6--gitops-continuous-deploy-flux-opt-in).
+- The staging bump gate only protects `main` when its run succeeds. If a run fails, or never starts because GitHub loses the signal's `workflow_run` event (which posts no alert), while a half bump sits on a bump PR that already has auto-merge on, the mixed pair can merge. Rare (it needs a GitHub or token outage at that moment) and handled by hand; see the [runbook](runbook/index.md#6--gitops-continuous-deploy-flux-opt-in).

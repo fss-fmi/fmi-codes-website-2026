@@ -23,9 +23,12 @@ on:
     branches: [flux-image-updates]
 
 # Never cancel a run in progress: each run reads the live branch, so the last one
-# to run has the final say on auto-merge.
+# to run has the final say on auto-merge. The event is in the group because a new
+# pending run cancels the one already pending, and a run the `if` below skips must
+# not cancel a pending push run. workflow_run matches by name, so a PR from a branch
+# named flux-image-updates can add a non-push run of a workflow with the signal's name.
 concurrency:
-  group: flux-auto-pr
+  group: flux-auto-pr-${{ github.event.workflow_run.event }}
   cancel-in-progress: false
 
 jobs:
