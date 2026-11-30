@@ -1,0 +1,26 @@
+name: Flux bump signal
+
+# Does nothing itself. A push run takes its workflow file from the pushed branch,
+# and Flux pushes flux-image-updates with a deploy key that can write any branch,
+# so the bump gate can't hold the bot app key on a push run (#313). This run's
+# completion starts "Open PR for Flux image bump" on workflow_run, from main, and
+# the gate reads the live branch from the API. Nothing from this run is trusted.
+#
+# Its file comes from the pushed branch, so a push that edits it can only keep its
+# own bump from opening a PR. It needs no permissions, secrets or checkout.
+
+on:
+  push:
+    branches:
+      - flux-image-updates
+
+permissions: {}
+
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+
+    steps:
+      - name: Hand the push to the bump gate
+        run: "true"

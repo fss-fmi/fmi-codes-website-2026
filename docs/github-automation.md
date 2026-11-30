@@ -18,28 +18,41 @@ so without the app every staging bump stalls. One-time setup, by an org admin:
 2. **Credentials:** copy the **Client ID** from the app page, then **Generate a private key**
    (a `.pem` downloads).
 3. **Install it:** **Install App → Only select repositories →** this repo.
-4. **Store them in the repo** (the key goes in through stdin, never as an argument):
+4. **Store them in the repo** (the key goes in through stdin, never as an argument). The key
+   goes in the `bot-app` environment, which only `main` can use: create it first, as in
+   [Secrets only `main` can use](#secrets-only-main-can-use).
 
    ```bash
    gh variable set BOT_APP_CLIENT_ID --repo fss-fmi/fmi-codes-website-2026 --body "Iv23li..."
-   gh secret set BOT_APP_PRIVATE_KEY --repo fss-fmi/fmi-codes-website-2026 < ~/Downloads/<app>.<date>.private-key.pem
+   gh secret set BOT_APP_PRIVATE_KEY --env bot-app --repo fss-fmi/fmi-codes-website-2026 < ~/Downloads/<app>.<date>.private-key.pem
    ```
 
    Keep the `.pem` in a password manager and delete the download. To rotate, generate a new
-   key on the app page, set the secret again and delete the old key there.
+   key on the app page, set the secret in `bot-app` again and delete the old key there.
 
 Also turn on **Settings → General → Allow auto-merge**. The repo's required checks (Lint, Unit
 & E2E tests, Frontend tests) still gate every merge; the app gets no bypass.
 
-`BOT_APP_PRIVATE_KEY` is still a repo-level secret, which any workflow on any branch can read:
-the bump workflow runs on pushes to `flux-image-updates` and the migrate and promote workflows
-can be dispatched from any branch, so it can't move to a `main`-only environment as it is.
-Tracked in [#313](https://github.com/fss-fmi/fmi-codes-website-2026/issues/313).
+### Flux bump signal
+
+A push run takes its workflow file from the pushed branch, and Flux pushes
+`flux-image-updates` with a deploy key that can write any branch, so the bump workflow can't
+hold the bot key on a push run. `.github/workflows/flux-bump-signal.yaml` (**Flux bump
+signal**) takes the push instead: no permissions, no secrets, no checkout and one step that
+does nothing. When its run finishes, **Open PR for Flux image bump** starts on `workflow_run`
+from `main`, only for a push run on `flux-image-updates`, and gets the key from `bot-app`. It
+trusts nothing from the signal: the gate reads the live branch from the API, as on every run.
+The signal's file comes from the pushed branch, so a push that edits it can only keep its own
+bump from opening a PR.
+
+[Slack CI alerts](#slack-ci-alerts) watch the bump workflow, not the signal. The bump workflow
+runs from `main`, so its failure alert names `main` and `main`'s commit, not the bump's; the
+bump it was about is the open PR from `flux-image-updates`.
 
 ## Secrets only `main` can use
 
-The Slack bot token and the Docker Hub credentials live in two environments, `slack` and
-`dockerhub`, whose deployment branches are `main` only ([ADR-020](adr/020-main-only-secret-environments.md)).
+The Slack bot token, the Docker Hub credentials and the bot app key live in three
+environments, `slack`, `dockerhub` and `bot-app`, whose deployment branches are `main` only ([ADR-020](adr/020-main-only-secret-environments.md)).
 A job gets an environment's secrets only when it names the environment and runs with
 `GITHUB_REF` on `main`. On any other branch a job that names the environment fails before its
 first step ("not allowed to deploy to slack due to environment protection rules"), and a job
@@ -47,17 +60,20 @@ that doesn't reads the secrets as empty. Every job
 that reads one names its environment with `deployment: false`, so it adds nothing to the
 deployment history:
 
-| Environment | Secrets                                 | Job                                                          |
-| ----------- | --------------------------------------- | ------------------------------------------------------------ |
-| `slack`     | `SLACK_BOT_TOKEN`                       | `slack-pr-feed.yaml` `post`, `slack-ci-alerts.yaml` `notify` |
-| `dockerhub` | `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` | `docker-cd.yaml` `build`                                     |
+| Environment | Secrets                                 | Job                                                                                                |
+| ----------- | --------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `slack`     | `SLACK_BOT_TOKEN`                       | `slack-pr-feed.yaml` `post`, `slack-ci-alerts.yaml` `notify`                                       |
+| `dockerhub` | `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` | `docker-cd.yaml` `build`                                                                           |
+| `bot-app`   | `BOT_APP_PRIVATE_KEY`                   | `flux-auto-pr.yaml` `open-pr`, `migrate-database.yaml` `migrate`, `promote-to-prod.yaml` `promote` |
 
 Their triggers all run with `main`: `pull_request_target`, `issue_comment`, `workflow_run`,
-`schedule` and pushes to `main`. Reviews can't, so the PR feed gets them through a
-[relay](#reviews-through-the-relay). Running **Build and Push Docker Image** by hand from a
-branch other than `main` is refused, and its failure posts in `#actions-notifications`.
-`tests/test_workflow_secrets.py` fails when a job reads a secret outside these environments;
-only `BOT_APP_PRIVATE_KEY` (#313) and `GITHUB_TOKEN` are allowed.
+`schedule`, pushes to `main` and `workflow_dispatch` from `main`. Reviews can't, so the PR feed
+gets them through a [relay](#reviews-through-the-relay), and neither can Flux's pushes to
+`flux-image-updates`, so the bump workflow gets them through a [signal](#flux-bump-signal).
+Running **Build and Push Docker Image**, **Migrate database** or **Promote to production** by
+hand from a branch other than `main` is refused, and the failure posts in
+`#actions-notifications`. `tests/test_workflow_secrets.py` fails when a job reads a secret
+outside these environments; only `GITHUB_TOKEN` is allowed.
 
 The workflows that read them can't change on `main` without review: `.github/CODEOWNERS` makes
 `@Hari-Hristov` the code owner of `.github/`, and the "NO merging in main" ruleset requires a
@@ -71,7 +87,7 @@ One-time setup, by a repo admin:
 1. **Environments:** **Settings → Environments → New environment** `slack`, then **Deployment
    branches and tags → Selected branches and tags → Add deployment branch or tag rule** `main`.
    Add no reviewers, wait timer or custom protection rule (a custom rule fails every
-   `deployment: false` job). The same for `dockerhub`.
+   `deployment: false` job). The same for `dockerhub` and `bot-app`.
 2. **Secrets** (each prompts, so the value stays out of shell history):
 
    ```bash
@@ -82,7 +98,8 @@ One-time setup, by a repo admin:
 
    The Docker Hub token is a personal access token with Read & Write access, from the account
    that owns the `fssfmi` images (**Docker Hub → Account settings → Personal access tokens**).
-   To rotate either token, set the secret again.
+   To rotate either token, set the secret again. `BOT_APP_PRIVATE_KEY` goes into `bot-app` from
+   its `.pem`, as in step 4 of the [bot app setup](#github-bot-app-for-automated-prs).
 
 3. **Remove the repo-level copies** once the jobs post and push from the environments:
    `gh secret delete <NAME> --repo fss-fmi/fmi-codes-website-2026`. A job sees repo secrets
@@ -160,8 +177,8 @@ Repo hardening: **Settings → Actions → Fork pull request workflows** require
 approval for all outside contributors (`all_external_contributors`), so no fork PR's
 workflows run until someone with write access approves them. `SLACK_BOT_TOKEN` lives in the
 `main`-only `slack` environment and `.github/` changes need the code owner's review, per
-[Secrets only `main` can use](#secrets-only-main-can-use). The jobs that hold the Slack or
-Docker Hub token pin every action by commit SHA (`tests/test_workflow_secrets.py` checks it);
+[Secrets only `main` can use](#secrets-only-main-can-use). The jobs that hold the Slack,
+Docker Hub or bot token pin every action by commit SHA (`tests/test_workflow_secrets.py` checks it);
 pinning the rest is tracked in
 [#164](https://github.com/fss-fmi/fmi-codes-website-2026/issues/164).
 

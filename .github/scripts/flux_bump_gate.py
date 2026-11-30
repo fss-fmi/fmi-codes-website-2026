@@ -1,6 +1,7 @@
 """Opens the Flux staging bump PR only once every image is on the same release.
 
-Run by .github/workflows/flux-auto-pr.yaml on every push to flux-image-updates.
+Run by .github/workflows/flux-auto-pr.yaml after each Flux bump signal run, so on
+every push to flux-image-updates.
 docker-cd builds both images in one job with one tag, but pushes them about a
 minute apart, and Flux scans each image repository on its own timer. A scan in
 that gap commits a bump for one image only. Merged, staging would run a new

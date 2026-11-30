@@ -1,23 +1,30 @@
-"""Guards for #163: workflow secrets only in main-only environments, and the review relay.
+"""Guards for #163 and #313: workflow secrets only in main-only environments, the review
+relay and the Flux bump signal.
 
 Text-based on purpose: CI installs no YAML parser.
 """
 
 import re
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
 GITHUB = ROOT / ".github"
 WORKFLOWS = GITHUB / "workflows"
-RELAY = WORKFLOWS / "pr-review-relay.yaml"
+REVIEW_RELAY = WORKFLOWS / "pr-review-relay.yaml"
 PR_FEED = WORKFLOWS / "slack-pr-feed.yaml"
 CI_ALERTS = WORKFLOWS / "slack-ci-alerts.yaml"
+FLUX_SIGNAL = WORKFLOWS / "flux-bump-signal.yaml"
+FLUX_AUTO_PR = WORKFLOWS / "flux-auto-pr.yaml"
+
+sys.path.insert(0, str(GITHUB / "scripts"))
+
+import flux_bump_gate  # noqa: E402
 
 # Their deployment branches are main only, a repo setting (docs/github-automation.md).
-MAIN_ONLY_ENVS = {"slack", "dockerhub"}
-# Still repo secrets: BOT_APP_PRIVATE_KEY is read on flux-image-updates and from
-# dispatches on any branch, so it waits for #313. GITHUB_TOKEN is per run.
-REPO_SECRETS = {"BOT_APP_PRIVATE_KEY", "GITHUB_TOKEN"}
+MAIN_ONLY_ENVS = {"slack", "dockerhub", "bot-app"}
+REPO_SECRETS = {"GITHUB_TOKEN"}
+HELD = ("secrets.", "github.token", "GITHUB_TOKEN", "actions/checkout", "uses:")
 
 SECRET_RE = re.compile(r"\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)")
 JOB_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$")
@@ -87,10 +94,10 @@ def workflow_name(text: str) -> str:
     return re.search(r"^name:\s*(.+?)\s*$", text, re.M).group(1).strip("'\"")
 
 
-def watched_workflows(text: str) -> list[str]:
-    """The `workflow_run.workflows` list, in flow (`[a, b]`) or block form."""
+def on_list(text: str, key: str) -> list[str]:
+    """A list under a trigger (`workflows`, `branches`), in flow (`[a, b]`) or block form."""
     lines = text.splitlines()
-    i = next(n for n, line in enumerate(lines) if line.startswith("    workflows:"))
+    i = next(n for n, line in enumerate(lines) if line.startswith(f"    {key}:"))
     inline = lines[i].split(":", 1)[1].strip()
     if inline:
         return [w.strip().strip("'\"") for w in inline.strip("[]").split(",") if w.strip()]
@@ -101,6 +108,10 @@ def watched_workflows(text: str) -> list[str]:
             break
         names.append(m.group(1).strip("'\""))
     return names
+
+
+def watched_workflows(text: str) -> list[str]:
+    return on_list(text, "workflows")
 
 
 def triggers(text: str) -> list[str]:
@@ -123,7 +134,8 @@ class TestSecretsStayOnMain:
     def test_the_moved_secrets_are_still_read(self):
         # Keeps the check above from passing on a parser that finds nothing.
         seen = {n for p in workflow_files() for n in SECRET_RE.findall(read(p))}
-        assert {"SLACK_BOT_TOKEN", "DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"} <= seen
+        moved = {"SLACK_BOT_TOKEN", "DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN", "BOT_APP_PRIVATE_KEY"}
+        assert moved <= seen
 
     def test_every_secret_is_inside_a_job(self):
         for path in workflow_files():
@@ -162,14 +174,14 @@ class TestSecretsStayOnMain:
                     m = USES_RE.match(line)
                     if m and not PINNED_RE.fullmatch(m.group(1)):
                         unpinned.append(f"{path.name} {job_id}: {m.group(1)}")
-        assert token_jobs == 3
+        assert token_jobs == 6
         assert unpinned == []
         assert not PINNED_RE.fullmatch("docker/login-action@v3")
 
 
 class TestReviewRelay:
     def test_relay_holds_nothing(self):
-        text = read(RELAY)
+        text = read(REVIEW_RELAY)
         # One permissions key, at the top and empty: a job-level block would widen it.
         keys = re.compile(r"^[ \t]*permissions:.*$", re.M)
         assert keys.findall(text) == ["permissions: {}"]
@@ -178,20 +190,44 @@ class TestReviewRelay:
         )
         assert keys.findall(widened) != ["permissions: {}"]
         assert triggers(text) == ["pull_request_review"]
-        for held in ("secrets.", "github.token", "GITHUB_TOKEN", "actions/checkout", "uses:"):
+        for held in HELD:
             assert held not in text, held
 
     def test_the_feed_hears_reviews_only_through_the_relay(self):
         text = read(PR_FEED)
         assert "pull_request_review" not in triggers(text)
         assert "workflow_run" in triggers(text)
-        assert watched_workflows(text) == [workflow_name(read(RELAY))]
+        assert watched_workflows(text) == [workflow_name(read(REVIEW_RELAY))]
 
     def test_ci_alerts_watches_neither_the_relay_nor_the_feed(self):
         watched = watched_workflows(read(CI_ALERTS))
         assert "CI" in watched
-        assert workflow_name(read(RELAY)) not in watched
+        assert workflow_name(read(REVIEW_RELAY)) not in watched
         assert workflow_name(read(PR_FEED)) not in watched
+
+
+class TestFluxBumpSignal:
+    def test_signal_holds_nothing(self):
+        text = read(FLUX_SIGNAL)
+        assert re.findall(r"^[ \t]*permissions:.*$", text, re.M) == ["permissions: {}"]
+        assert triggers(text) == ["push"]
+        assert on_list(text, "branches") == [flux_bump_gate.BRANCH]
+        assert "environment:" not in text
+        for held in HELD:
+            assert held not in text, held
+
+    def test_the_gate_hears_pushes_only_through_the_signal(self):
+        text = read(FLUX_AUTO_PR)
+        assert triggers(text) == ["workflow_run"]
+        assert watched_workflows(text) == [workflow_name(read(FLUX_SIGNAL))]
+        assert on_list(text, "branches") == [flux_bump_gate.BRANCH]
+        assert "    if: github.event.workflow_run.event == 'push'" in text.splitlines()
+        assert environment(jobs(text)["open-pr"]) == {"name": "bot-app", "deployment": "false"}
+
+    def test_ci_alerts_watches_the_gate_not_the_signal(self):
+        watched = watched_workflows(read(CI_ALERTS))
+        assert workflow_name(read(FLUX_AUTO_PR)) in watched
+        assert workflow_name(read(FLUX_SIGNAL)) not in watched
 
 
 def test_codeowners_review_every_github_change():

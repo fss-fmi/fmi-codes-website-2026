@@ -576,20 +576,24 @@ alone to `flux-image-updates`. `flux-auto-pr.yaml` therefore runs a gate
 | all match   | Opens the PR (or reuses the open one), titles it `deploy: bump <old> -> <new>` from the tags, enables auto-merge.                   |
 | match main  | Nothing to bump; opens nothing.                                                                                                     |
 
-The next scan bumps the second image, and that push's run opens or re-arms the PR. Runs share
-a concurrency group that never cancels a run in progress; each reads the live branch rather
-than the commit that started it, so the last run decides and an older one can't undo it. The
+The next scan bumps the second image, and the gate run that push starts opens or re-arms the
+PR. Each push to `flux-image-updates` runs the secretless **Flux bump signal**, whose finished
+run starts the gate from `main` ([Flux bump signal](../github-automation.md#flux-bump-signal)).
+Gate runs share a concurrency group that never cancels a run in progress; each reads the live
+branch rather than the commit that started it, so the last run decides and an older one can't
+undo it. The
 gate only touches a PR from this repo's own `flux-image-updates` branch: `gh pr list --head`
 matches the branch name alone, so a fork's PR from a branch of the same name is skipped.
 
 **Known gap (accepted 2026-11-09): a failed gate run can let a half bump merge.** The gate
 protects `main` only when it runs. It takes three things at once: a bump PR is already open
 with auto-merge on (the previous release's CI hasn't finished), Flux pushes a half bump of the
-next release onto it, and that push's **Open PR for Flux image bump** run fails (a GitHub or
-bot token outage). Auto-merge then stays on, and the half bump merges once CI passes. Staging
-runs a mixed pair until the next scan bumps the second image a few minutes later, and a
-promote in that window would send the mixed pair to prod. When the CI alert reports a failed
-gate run, check the open bump PR's tags; if they differ, turn auto-merge off by hand until the
+next release onto it, and the **Open PR for Flux image bump** run started by that push fails
+(a GitHub or bot token outage). Auto-merge then stays on, and the half bump merges once CI
+passes. Staging runs a mixed pair until the next scan bumps the second image a few minutes
+later, and a promote in that window would send the mixed pair to prod. When the CI alert
+reports a failed gate run (it names `main` and `main`'s commit, since the gate runs from
+`main`), check the open bump PR's tags; if they differ, turn auto-merge off by hand until the
 next scan completes the release:
 `gh pr merge <number> --repo fss-fmi/fmi-codes-website-2026 --disable-auto`. Not closed in
 code on purpose: a required CI check that fails mismatched bump PRs would block it, but would
@@ -780,7 +784,8 @@ To deploy this under your own project (your Docker Hub, your domain, your keys),
 - **Flux git URL / deploy key**: `flux-bootstrap.sh` defaults to
   `ssh://git@github.com/fss-fmi/fmi-codes-website-2026.git`; override with
   `GIT_URL=… bash …` and add your own deploy key (step 6).
-- **Bot app**: create your own and set `BOT_APP_CLIENT_ID` / `BOT_APP_PRIVATE_KEY`, per
+- **Bot app**: create your own and set `BOT_APP_CLIENT_ID` and `BOT_APP_PRIVATE_KEY` (in a
+  `bot-app` environment limited to `main`, as for Docker Hub), per
   [GitHub bot app for automated PRs](../github-automation.md#github-bot-app-for-automated-prs).
 - **Slack PR feed and CI alerts**: set `SLACK_BOT_TOKEN` (in a `slack` environment limited to
   `main`, as for Docker Hub), `SLACK_PR_CHANNEL_ID` and

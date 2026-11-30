@@ -2,6 +2,8 @@ name: Promote to production
 
 # Pushes and opens the PR as the fmi-codes-bot GitHub App, not GITHUB_TOKEN, so CI on
 # the PR starts by itself instead of waiting for "Approve workflows to run".
+# Dispatch it from main: the bot app key is in the bot-app environment, which only
+# main can use (#313), so a run from another branch is refused before its first step.
 
 on:
   workflow_dispatch:
@@ -22,13 +24,16 @@ concurrency:
 jobs:
   promote:
     runs-on: ubuntu-latest
+    environment:
+      name: bot-app
+      deployment: false
     permissions:
       contents: read
 
     steps:
       - name: Get a fmi-codes-bot token
         id: app-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.BOT_APP_CLIENT_ID }}
           private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
@@ -44,7 +49,7 @@ jobs:
           echo "email=${user_id}+${APP_SLUG}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"
 
       - name: Checkout main
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           token: ${{ steps.app-token.outputs.token }}
