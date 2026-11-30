@@ -3,6 +3,7 @@ kind: Kustomization
 namespace: fmi-codes
 resources:
 - ../../base/app
+- db-migrate-job.yaml
 patches:
 - path: backend-capacity-patch.yaml
   target:
