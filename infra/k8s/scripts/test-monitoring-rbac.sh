@@ -98,31 +98,45 @@ cluster_roles="$(out 'select(.kind == "ClusterRole") | .metadata.name')"
 check "the operator's ClusterRole is rendered" \
   "$(grep -qx "$release-operator" <<< "$cluster_roles" || echo "ClusterRole $release-operator not found")"
 
-# yq's `|` binds tighter than `and` and `or`, so every pipe inside them is bracketed: unbracketed,
-# the resources test ran on the ClusterRole instead of the rule and this never matched.
-secret_readers_query='select(.kind == "ClusterRole") | select((.rules // [])[] | (((.apiGroups // [])[] | (. == "" or . == "*")) and ((.resources // [])[] | (. == "secrets" or . == "*")))) | .metadata.name'
-chart_readers="$(query defaults.yaml "$secret_readers_query")"
+# yq only prints one name|apiGroups|resources line per rule and awk does the matching: a yq `and`
+# over two piped streams first matched nothing, then, bracketed, matched kps-admission, which
+# reads no Secrets. An empty apiGroups field is the core group.
+secret_readers() {
+  query "$1" 'select(.kind == "ClusterRole") | .metadata.name + "|" + ((.rules // [])[] | (((.apiGroups // []) | join(",")) + "|" + ((.resources // []) | join(","))))' \
+    | awk -F'|' '{
+        core = ($2 == "")
+        n = split($2, groups, ",")
+        for (i = 1; i <= n; i++) if (groups[i] == "" || groups[i] == "*") core = 1
+        m = split($3, resources, ",")
+        for (i = 1; i <= m; i++) if (core && (resources[i] == "secrets" || resources[i] == "*")) { print $1; break }
+      }' \
+    | sort -u
+}
+
+chart_readers="$(secret_readers defaults.yaml)"
 check "the Secret check finds the chart's own readers in its defaults" \
   "$(for name in "$release-operator" "$release-kube-state-metrics"; do
        grep -qx "$name" <<< "$chart_readers" || echo "ClusterRole $name not found among: ${chart_readers:-nothing}"
      done)"
 
-secret_readers="$(out "$secret_readers_query")"
+secret_readers="$(secret_readers out.yaml)"
 check "no ClusterRole grants secrets" "$secret_readers"
 
-grafana_cluster="$(out 'select((.kind == "ClusterRole" or .kind == "ClusterRoleBinding") and (.metadata.name | test("grafana"))) | .kind + "/" + .metadata.name')"
-check "no Grafana ClusterRole or ClusterRoleBinding" "$grafana_cluster"
-
-grafana_roles="$(out 'select(.kind == "Role" and (.metadata.name | test("grafana"))) | .metadata.name')"
-check "the chart renders no Grafana Role" "$grafana_roles"
+# Listed without yq booleans and filtered here, for the same reason; the listing must show
+# Grafana's own RoleBinding, so the checks that find nothing below aren't reading an empty list.
+rbac_objects="$(out 'select(.kind != null) | .kind + "/" + .metadata.name + "/" + (.metadata.namespace // "")')"
+check "the listing shows RoleBinding $release-grafana in $namespace" \
+  "$(grep -qx "RoleBinding/$release-grafana/$namespace" <<< "$rbac_objects" || echo "not found")"
+check "no Grafana ClusterRole or ClusterRoleBinding" \
+  "$(grep -E '^ClusterRole(Binding)?/[^/]*grafana' <<< "$rbac_objects" || true)"
+check "the chart renders no Grafana Role" "$(grep -E '^Role/[^/]*grafana' <<< "$rbac_objects" || true)"
+check "no Role or RoleBinding outside $namespace" \
+  "$(awk -F/ -v ns="$namespace" '($1 == "Role" || $1 == "RoleBinding") && $3 != ns' <<< "$rbac_objects")"
 
 # Named here, not read from the values: the RoleBinding is rendered from that same value.
 grafana_binding="$(out 'select(.kind == "RoleBinding" and .metadata.name == "'"$release"'-grafana") | .metadata.namespace + " " + .roleRef.kind + "/" + .roleRef.name')"
 check "Grafana binds kps-grafana-sidecar in $namespace" \
   "$(expect "$grafana_binding" "$namespace Role/kps-grafana-sidecar")"
-
-elsewhere="$(out 'select((.kind == "Role" or .kind == "RoleBinding") and .metadata.namespace != "'"$namespace"'") | .kind + "/" + .metadata.name + " in " + (.metadata.namespace // "no namespace")')"
-check "no Role or RoleBinding outside $namespace" "$elsewhere"
 
 chart_resources="$(query defaults.yaml 'select(.kind == "Deployment" and .metadata.name == "'"$release"'-kube-state-metrics") | .spec.template.spec.containers[].args[] | select(test("^--resources="))')"
 chart_collectors="$(sed 's/^--resources=//' <<< "$chart_resources" | tr ',' '\n' | { grep -vx secrets || true; } | sort)"
