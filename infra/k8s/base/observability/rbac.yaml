@@ -1,0 +1,40 @@
+# Monitoring reads no Secret outside its own namespace (ADR-021). The kps HelmRelease binds
+# these instead of the chart's cluster-wide rules.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kps-grafana-sidecar
+  namespace: monitoring
+rules:
+  # The chart's own Role would add secrets. Turning on the alerts, plugins or notifiers sidecar
+  # later needs `resource: configmap` on it too, or it gets 403s on secrets.
+  - apiGroups: ['']
+    resources: [configmaps]
+    verbs: [get, watch, list]
+---
+# The operator reads the Secrets its Prometheus and Alertmanager mount (alertmanager-slack,
+# kps-admission and the ones it generates). The HelmRelease's postRenderer takes secrets out of
+# the chart's ClusterRole, so this is its only Secret access.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kps-operator-secrets
+  namespace: monitoring
+rules:
+  - apiGroups: ['']
+    resources: [secrets]
+    verbs: ['*']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kps-operator-secrets
+  namespace: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kps-operator-secrets
+subjects:
+  - kind: ServiceAccount
+    name: kps-operator
+    namespace: monitoring

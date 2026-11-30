@@ -38,6 +38,23 @@ spec:
         name: prometheus-community
         namespace: flux-system
       interval: 1h
+  # The operator's ClusterRole has no value to narrow it, so secrets come out here and
+  # rbac.yaml grants them in monitoring only (ADR-021). A failed `test` fails the upgrade, but a
+  # renamed ClusterRole skips the patch silently: test-monitoring-rbac.sh and the runbook's
+  # post-upgrade check catch that.
+  postRenderers:
+    - kustomize:
+        patches:
+          - target:
+              kind: ClusterRole
+              name: kps-operator
+            patch: |
+              - op: test
+                path: /rules/2/resources
+                value: [configmaps, secrets]
+              - op: replace
+                path: /rules/2/resources
+                value: [configmaps]
   values:
     fullnameOverride: kps
     alertmanager:
@@ -229,14 +246,15 @@ spec:
           - name: fmi-codes.tunnel
             rules:
               # A cloudflared pod is ready only while it holds a connection to Cloudflare, so this
-              # reads readiness, not cloudflared's own connection gauge. Only a cluster holding the
-              # tunnel's Secret serves it, so one running prod without it (SERVE_PROD_TUNNEL off)
-              # never reports the real site down.
+              # reads readiness, not cloudflared's own connection gauge. Only a cluster marked as
+              # serving the tunnel (the cloudflared-serving ConfigMap deploy-ingress.sh applies
+              # with its Secret) fires, so one running prod without it never reports the real
+              # site down. kube-state-metrics doesn't read Secrets (ADR-021), hence the marker.
               - alert: CloudflareTunnelDown
                 expr: |-
                   kube_deployment_status_replicas_available{job="kube-state-metrics", namespace="fmi-codes", deployment="cloudflared"} < 1
                   and on (namespace)
-                  kube_secret_info{job="kube-state-metrics", namespace="fmi-codes", secret="cloudflared-tunnel"}
+                  kube_configmap_info{job="kube-state-metrics", namespace="fmi-codes", configmap="cloudflared-serving"}
                 for: 3m
                 labels:
                   severity: critical
@@ -249,6 +267,17 @@ spec:
         existingSecret: grafana-admin
         userKey: admin-user
         passwordKey: admin-password
+      # The chart's rules give the sidecars secrets with configmaps, cluster-wide unless
+      # namespaced. Bind rbac.yaml's configmaps-only Role in monitoring instead (ADR-021).
+      rbac:
+        namespaced: true
+        useExistingRole: kps-grafana-sidecar
+      sidecar:
+        dashboards:
+          resource: configmap
+          searchNamespace: monitoring
+        datasources:
+          resource: configmap
       persistence:
         enabled: true
         size: 1Gi
@@ -667,6 +696,11 @@ spec:
                   }
                 ]
               }
+    # The operator watches only monitoring, where rbac.yaml lets it read Secrets. A
+    # ServiceMonitor, PodMonitor or PrometheusRule anywhere else is ignored without an error.
+    prometheusOperator:
+      namespaces:
+        releaseNamespace: true
     prometheus:
       prometheusSpec:
         retention: "14d"
@@ -696,6 +730,37 @@ spec:
         limits:
           memory: 64Mi
     kube-state-metrics:
+      # The chart's default list without secrets, so it can't list Secrets (ADR-021). A list
+      # replaces the chart's, so a collector a later chart adds isn't picked up: diff the
+      # defaults on every kps bump (runbook §7).
+      collectors:
+        - certificatesigningrequests
+        - configmaps
+        - cronjobs
+        - daemonsets
+        - deployments
+        - endpointslices
+        - horizontalpodautoscalers
+        - ingresses
+        - jobs
+        - leases
+        - limitranges
+        - mutatingwebhookconfigurations
+        - namespaces
+        - networkpolicies
+        - nodes
+        - persistentvolumeclaims
+        - persistentvolumes
+        - poddisruptionbudgets
+        - pods
+        - replicasets
+        - replicationcontrollers
+        - resourcequotas
+        - services
+        - statefulsets
+        - storageclasses
+        - validatingwebhookconfigurations
+        - volumeattachments
       resources:
         requests:
           cpu: 20m
