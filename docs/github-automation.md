@@ -41,7 +41,9 @@ Tracked in [#313](https://github.com/fss-fmi/fmi-codes-website-2026/issues/313).
 The Slack bot token and the Docker Hub credentials live in two environments, `slack` and
 `dockerhub`, whose deployment branches are `main` only ([ADR-020](adr/020-main-only-secret-environments.md)).
 A job gets an environment's secrets only when it names the environment and runs with
-`GITHUB_REF` on `main`, so a workflow pushed to any other branch reads them as empty. Every job
+`GITHUB_REF` on `main`. On any other branch a job that names the environment fails before its
+first step ("not allowed to deploy to slack due to environment protection rules"), and a job
+that doesn't reads the secrets as empty. Every job
 that reads one names its environment with `deployment: false`, so it adds nothing to the
 deployment history:
 
@@ -195,7 +197,8 @@ finishes, the feed starts on `workflow_run` from `main` and reads the PR's revie
 API. It trusts the relay run only for which PR it points at: the run's PR list, filtered to
 this repo, or for a fork PR its head owner and branch. Every PR at the reviewed commit is
 scanned (one branch can be PR'd into two bases); when none is there (pushed since the review,
-or a reused head branch name), the open PRs and those updated in the last hour are.
+or a reused head branch name), the open PRs and those updated in the last hour are. A review
+on a merged or closed PR posts in its thread too.
 
 Each scan posts every review the thread lacks (keyed by review id, so a review the old
 `pull_request_review` path posted is never posted again), with the same checks as before: no
