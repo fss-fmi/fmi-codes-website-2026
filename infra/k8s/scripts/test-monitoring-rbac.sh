@@ -98,7 +98,9 @@ cluster_roles="$(out 'select(.kind == "ClusterRole") | .metadata.name')"
 check "the operator's ClusterRole is rendered" \
   "$(grep -qx "$release-operator" <<< "$cluster_roles" || echo "ClusterRole $release-operator not found")"
 
-secret_readers_query='select(.kind == "ClusterRole") | select((.rules // [])[] | ((.apiGroups // [])[] | . == "" or . == "*") and ((.resources // [])[] | . == "secrets" or . == "*")) | .metadata.name'
+# yq's `|` binds tighter than `and` and `or`, so every pipe inside them is bracketed: unbracketed,
+# the resources test ran on the ClusterRole instead of the rule and this never matched.
+secret_readers_query='select(.kind == "ClusterRole") | select((.rules // [])[] | (((.apiGroups // [])[] | (. == "" or . == "*")) and ((.resources // [])[] | (. == "secrets" or . == "*")))) | .metadata.name'
 chart_readers="$(query defaults.yaml "$secret_readers_query")"
 check "the Secret check finds the chart's own readers in its defaults" \
   "$(for name in "$release-operator" "$release-kube-state-metrics"; do
