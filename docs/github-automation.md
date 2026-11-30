@@ -268,3 +268,5 @@ gh variable set SLACK_ACTIONS_CHANNEL_ID --repo fss-fmi/fmi-codes-website-2026 -
 
 Without `SLACK_ACTIONS_CHANNEL_ID` nothing posts; without `SLACK_PR_CHANNEL_ID` only the
 thread replies are skipped.
+
+<!-- Relay smoke test for #163. Never merged. -->
