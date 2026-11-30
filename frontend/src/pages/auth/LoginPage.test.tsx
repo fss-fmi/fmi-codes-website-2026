@@ -267,6 +267,29 @@ test('ADMIN in the dropdown hides FORGOT PASSWORD, as the button does', () => {
   expect(screen.queryByRole('button', { name: /forgot password/i })).toBeNull();
 });
 
+const registerLink = () => screen.queryByRole('link', { name: /register here/i });
+
+test('only PARTICIPANT offers the register link: mentors are seeded and the admin is config', () => {
+  renderLogin();
+  expect(registerLink()).toHaveAttribute('href', '/registration');
+  fireEvent.click(screen.getByRole('button', { name: 'MENTOR' }));
+  expect(registerLink()).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'ADMIN' }));
+  expect(registerLink()).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'PARTICIPANT' }));
+  expect(registerLink()).toBeInTheDocument();
+});
+
+test('the dropdown hides the register link for MENTOR and ADMIN, as the buttons do', () => {
+  mobile = true;
+  renderLogin();
+  expect(registerLink()).toBeInTheDocument();
+  fireEvent.change(roleSelect()!, { target: { value: 'mentor' } });
+  expect(registerLink()).toBeNull();
+  fireEvent.change(roleSelect()!, { target: { value: 'admin' } });
+  expect(registerLink()).toBeNull();
+});
+
 test('the chosen role survives crossing the breakpoint both ways', () => {
   renderLogin();
   fireEvent.click(screen.getByRole('button', { name: 'MENTOR' }));
