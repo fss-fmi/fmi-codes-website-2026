@@ -64,6 +64,16 @@ docker run --rm -v "$(host_path "$work"):/work:ro" --entrypoint helm "$HELM_IMAG
 docker run --rm -v "$(host_path "$work"):/work:ro" "$KUBECTL_IMAGE" \
   kustomize /work > "$work/out.yaml"
 
+# Every check below that looks for nothing would pass on an empty render.
+objects() { grep -c '^kind: ' "$1" || true; }
+read_back="$(out 'select(.kind != null) | .kind' | wc -l)"
+echo "objects: $(objects "$work/rendered.yaml") rendered, $(objects "$work/out.yaml") after the patches, $read_back read back"
+if [ "$read_back" -lt 50 ]; then
+  echo "the render came out (almost) empty; the kustomization was:" >&2
+  cat "$work/kustomization.yaml" >&2
+  exit 1
+fi
+
 # Each query is assigned on its own line, so a failing yq stops the script (set -e) instead of
 # reading as an empty, passing result.
 expect() {
@@ -82,7 +92,8 @@ check "no Grafana ClusterRole or ClusterRoleBinding" "$grafana_cluster"
 
 ksm_resources="$(out 'select(.kind == "Deployment" and .metadata.name == "'"$release"'-kube-state-metrics") | .spec.template.spec.containers[].args[] | select(test("^--resources="))')"
 check "kube-state-metrics has a resource list without secrets" \
-  "$(if [ -z "$ksm_resources" ] || grep -qE '(=|,)secrets(,|$)' <<< "$ksm_resources"; then echo "$ksm_resources"; fi)"
+  "$(if [ -z "$ksm_resources" ]; then echo "no --resources on $release-kube-state-metrics"
+     elif grep -qE '(=|,)secrets(,|$)' <<< "$ksm_resources"; then echo "$ksm_resources"; fi)"
 
 operator_ns="$(out 'select(.kind == "Deployment" and .metadata.name == "'"$release"'-operator") | .spec.template.spec.containers[].args[] | select(test("^--namespaces="))')"
 check "the operator watches only $namespace" "$(expect "$operator_ns" "--namespaces=$namespace")"
