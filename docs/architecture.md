@@ -174,7 +174,7 @@ Recorded as Architecture Decision Records in `docs/adr/`:
 - [ADR-017](adr/017-prod-through-cloudflare-tunnel.md): prod is reached only through a Cloudflare Tunnel run in the cluster, with Cloudflare's certificate and the visitor's address from `CF-Connecting-IP`; nothing on the server listens to the internet.
 - [ADR-018](adr/018-mentor-seed-in-sops-secret.md): the mentor seed is personal data, so it lives only in a SOPS-encrypted Secret per env that the backend mounts; production has no default seed and no default mentor password.
 - [ADR-019](adr/019-freeze-teams-on-confirmed-matching.md): confirmed matching freezes participant team changes and preferences; the admin edits members and mentors by hand in the TEAMS tab, and every writer of `team_mentors` locks `matching_state` first.
-- [ADR-020](adr/020-main-only-secret-environments.md): the Slack and Docker Hub secrets live in environments only `main` can use, reviews reach the PR feed through a secretless relay workflow and `.github/` changes need the code owner's review; the bot app key waits for #313.
+- [ADR-020](adr/020-main-only-secret-environments.md): the Slack, Docker Hub and bot app secrets live in environments only `main` can use, reviews reach the PR feed and Flux's pushes reach the bump workflow through secretless workflows and `.github/` changes need the code owner's review.
 
 ## External dependencies
 
@@ -195,4 +195,4 @@ Recorded as Architecture Decision Records in `docs/adr/`:
 - The API contract is hand maintained on both sides; nothing generates or checks it.
 - `hackathon_events` exists in the schema but nothing links teams to an event.
 - `GET /api/ranking` (file-based legacy rankings) is not used by the frontend.
-- The staging bump gate only protects `main` when its run succeeds. If a run fails while a half bump sits on a bump PR that already has auto-merge on, the mixed pair can merge. Rare (it needs a GitHub or token outage at that moment) and handled by hand; see the [runbook](runbook/index.md#6--gitops-continuous-deploy-flux-opt-in).
+- The staging bump gate only protects `main` when its run succeeds. If a run fails, or never starts because GitHub loses the signal's `workflow_run` event (which posts no alert), while a half bump sits on a bump PR that already has auto-merge on, the mixed pair can merge. Rare (it needs a GitHub or token outage at that moment) and handled by hand; see the [runbook](runbook/index.md#6--gitops-continuous-deploy-flux-opt-in).

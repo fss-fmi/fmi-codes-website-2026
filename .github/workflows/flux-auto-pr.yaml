@@ -8,22 +8,37 @@ name: Open PR for Flux image bump
 # The PR opens, and auto-merge stays on, only while every staging image is on the
 # same tag (.github/scripts/flux_bump_gate.py). Flux can commit the backend's bump
 # before the frontend image exists; that half bump waits for the next scan.
+#
+# Started on workflow_run by the Flux bump signal, which runs on every push to
+# flux-image-updates, so this file comes from main and only main needs the bot app
+# key, in the bot-app environment (#313). A push run would take the pushed
+# branch's copy, and Flux's deploy key can write any branch. The gate reads only
+# the live branch, so neither the signal nor the `if` below is trusted for anything.
 
 on:
-  push:
-    branches:
-      - flux-image-updates
+  workflow_run:
+    # Must match the signal's `name:` exactly.
+    workflows: [Flux bump signal]
+    types: [completed]
+    branches: [flux-image-updates]
 
 # Never cancel a run in progress: each run reads the live branch, so the last one
-# to run has the final say on auto-merge.
+# to run has the final say on auto-merge. The event is in the group because a new
+# pending run cancels the one already pending, and a run the `if` below skips must
+# not cancel a pending push run. workflow_run matches by name, so a PR from a branch
+# named flux-image-updates can add a non-push run of a workflow with the signal's name.
 concurrency:
-  group: flux-auto-pr
+  group: flux-auto-pr-${{ github.event.workflow_run.event }}
   cancel-in-progress: false
 
 jobs:
   open-pr:
+    if: github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    environment:
+      name: bot-app
+      deployment: false
     permissions:
       contents: read
 
@@ -38,7 +53,7 @@ jobs:
 
       - name: Get a fmi-codes-bot token
         id: app-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.BOT_APP_CLIENT_ID }}
           private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
