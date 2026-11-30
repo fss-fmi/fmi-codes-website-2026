@@ -52,8 +52,12 @@ namespace="$(hr '.spec.targetNamespace')"
   || { echo "could not read the chart from $obs_dir/helmrelease.yaml" >&2; exit 1; }
 
 hr '.spec.values' > "$work/values.yaml"
-hr '{"resources": ["rendered.yaml"], "patches": [.spec.postRenderers[].kustomize.patches[]]} | .. style=""' \
-  > "$work/kustomization.yaml"
+# yq would build an object from the HelmRepository document too (an empty one, which kustomize
+# reads first), so only the patch list comes from yq.
+{
+  printf 'resources:\n  - rendered.yaml\npatches:\n'
+  hr '.spec.postRenderers[].kustomize.patches'
+} > "$work/kustomization.yaml"
 grep -q 'kind: ClusterRole' "$work/kustomization.yaml" \
   || { echo "no ClusterRole postRenderer patch in $obs_dir/helmrelease.yaml" >&2; exit 1; }
 
