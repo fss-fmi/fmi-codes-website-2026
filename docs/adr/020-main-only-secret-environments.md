@@ -20,6 +20,6 @@ GitHub hands an environment's secrets only to a job that names the environment, 
 
 ## Consequences
 
-- **Easier**: a workflow pushed to a branch reads the Slack and Docker Hub secrets as empty, and the workflows that do read them can't change without the code owner. Reviews on fork PRs post too, which they couldn't when the review run held the token.
+- **Easier**: a workflow pushed to another branch can't get the Slack and Docker Hub secrets (a job that names their environment fails before its first step, and one that doesn't reads them as empty), and the workflows that do read them can't change without the code owner. Reviews on fork PRs post too, which they couldn't when the review run held the token.
 - **Harder**: the bypass covers every repo admin (4 today), not only the code owner, so an admin can still merge a `.github/` change nobody else reviewed. A review posts after two runs instead of one, and a fork PR's relay run may wait for the fork workflow approval. `Build and Push Docker Image` can no longer be dispatched from a branch. A fork of this repo needs both environments for the same protection; repo-level secrets still work, unprotected.
 - **Failure mode**: if an environment is missing, GitHub creates it on first use with no branch rule and no secrets, so the job finds no token: the feed and alerts skip quietly and the image build fails its Docker Hub login (and alerts). Nothing about the relay can be tested before it is on `main`, since `workflow_run` only fires for the default branch's copy of the feed.
