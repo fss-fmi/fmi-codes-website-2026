@@ -99,7 +99,7 @@ jobs:
           sys.exit(1 if bad or missing else 0)
           EOF
 
-      # Without --no-deps compose would restart the master the tests shut down, empty.
+      # --no-deps: the first run stopped the master, so waiting on its health gate is a race.
       - name: An unreachable stack fails the tests instead of skipping them
         run: |
           rc=0

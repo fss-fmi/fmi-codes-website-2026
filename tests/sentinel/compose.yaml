@@ -1,7 +1,4 @@
-# CI's Redis Sentinel job (tests/test_sentinel_live.py). The shape of the cluster's Bitnami
-# chart: 1 master, 2 replicas, 3 sentinels behind one host name, a password on all of them.
-# The password is a fixed test value with URI-reserved characters on purpose: the limiter once
-# percent-encoded it into a URI that `limits` never decodes.
+# CI's Redis Sentinel job (tests/test_sentinel_live.py); the stack is described in docs/testing.md.
 # Run: docker compose -f tests/sentinel/compose.yaml run --rm tests
 name: fmi-codes-sentinel-ci
 
@@ -12,10 +9,8 @@ x-redis: &redis
   environment:
     REDISCLI_AUTH: *password
 
-# A node's container outlives its redis-server, so after the tests SHUTDOWN a master its host
-# name still resolves. Once a container exits, Docker DNS takes 5 s to fail
-# each lookup of its name, and Sentinel's blocking lookups put every sentinel into TILT mode,
-# where it never fails over.
+# The container must outlive redis-server: once it exits, its name stops resolving and every
+# sentinel's lookups stall it into TILT mode, so a stopped master is never failed over.
 x-node: &node
   <<: *redis
   init: true
@@ -66,8 +61,6 @@ x-sentinel: &sentinel
     start_period: 30s
 
 services:
-  # No restart policy: after the live tests SHUTDOWN the master it must stay down, since a
-  # restart would bring it back as an empty master.
   redis-master:
     <<: *node
     command:
@@ -145,6 +138,8 @@ services:
       - sh
       - -c
       - >-
+        { chown "$$(stat -c %u:%g /repo)" /results ||
+        echo "chown failed: tests/sentinel/results keeps its owner" >&2; } &&
         pip install -q -r backend/requirements.txt &&
         exec pytest -p no:cacheprovider -v --junitxml=/results/junit.xml
         tests/test_sentinel_live.py
