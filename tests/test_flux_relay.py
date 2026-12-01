@@ -996,7 +996,7 @@ def test_only_the_slack_and_relay_alerts_exist():
 RELAY_DIR = ROOT / "infra" / "k8s" / "base" / "flux-relay"
 
 
-def test_network_policy_admits_only_alertmanager_on_the_relay_port():
+def test_network_policy_admits_only_flux_system_and_alertmanager_on_the_relay_port():
     policy = (RELAY_DIR / "networkpolicy.yaml").read_text(encoding="utf-8")
     deployment = (RELAY_DIR / "deployment.yaml").read_text(encoding="utf-8")
     port = re.search(r"^ +containerPort: (\d+)$", deployment, re.M).group(1)
@@ -1010,6 +1010,7 @@ def test_network_policy_admits_only_alertmanager_on_the_relay_port():
         "    - Ingress\n"
         "  ingress:\n"
         "    - from:\n"
+        "        - podSelector: {}\n"
         "        - namespaceSelector:\n"
         "            matchLabels:\n"
         "              kubernetes.io/metadata.name: monitoring\n"

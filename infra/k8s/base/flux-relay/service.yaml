@@ -1,5 +1,4 @@
-# Only pods in flux-system (Flux's allow-egress NetworkPolicy) and Alertmanager
-# (networkpolicy.yaml) can reach it.
+# Only pods in flux-system and Alertmanager can reach it (networkpolicy.yaml).
 apiVersion: v1
 kind: Service
 metadata:

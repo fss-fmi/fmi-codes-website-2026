@@ -1,9 +1,10 @@
 # Flux's allow-egress NetworkPolicy admits only pods in flux-system. This adds Alertmanager, and
-# only on the relay's port.
+# repeats the flux-system rule so notification-controller still reaches the relay on a Flux
+# installed without its network policies.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: flux-relay-from-alertmanager
+  name: flux-relay-ingress
   namespace: flux-system
 spec:
   podSelector:
@@ -13,6 +14,7 @@ spec:
     - Ingress
   ingress:
     - from:
+        - podSelector: {}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: monitoring
