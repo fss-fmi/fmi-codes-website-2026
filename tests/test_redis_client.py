@@ -316,7 +316,8 @@ def test_a_bad_timeout_falls_back_to_the_default(clear_redis_env, raw):
 
 
 def test_sentinel_client_carries_timeouts_on_both_connection_kinds(clear_redis_env):
-    """CI has no Sentinel (#24), so the wiring is checked against the constructor calls."""
+    """The wiring is checked against the constructor calls here; tests/test_sentinel_live.py
+    runs a live Sentinel in its own CI job."""
     clear_redis_env.setenv("REDIS_SENTINELS", "s1:26379")
     clear_redis_env.setenv("REDIS_MASTER_NAME", "mymaster")
     fake_sentinel = MagicMock()
@@ -340,6 +341,14 @@ def test_limiter_storage_options_for_a_url(clear_redis_env):
     assert options["socket_timeout"] == options["socket_connect_timeout"] == 0.5
     assert _never_retries(options["retry"])
     assert "sentinel_kwargs" not in options
+    assert "password" not in options
+
+
+def test_limiter_storage_options_carry_the_password_for_a_url(clear_redis_env):
+    """As _build_client does; a password inside REDIS_URL still wins in redis-py's from_url."""
+    clear_redis_env.setenv("REDIS_URL", "redis://localhost:6379/0")
+    clear_redis_env.setenv("REDIS_PASSWORD", "pw")
+    assert redis_client.build_limiter_storage_options()["password"] == "pw"
 
 
 def test_limiter_storage_options_for_sentinel_cover_the_sentinels(clear_redis_env):
@@ -351,6 +360,7 @@ def test_limiter_storage_options_for_sentinel_cover_the_sentinels(clear_redis_en
     assert options["socket_timeout"] == sentinel_kwargs["socket_timeout"] == 0.3
     assert options["socket_connect_timeout"] == sentinel_kwargs["socket_connect_timeout"] == 0.5
     assert _never_retries(sentinel_kwargs["retry"])
+    assert "password" not in options and "password" not in sentinel_kwargs
 
 
 def test_limiter_sentinel_storage_gets_the_options(clear_redis_env):
@@ -367,7 +377,7 @@ def test_limiter_sentinel_storage_gets_the_options(clear_redis_env):
         )
     kwargs = sentinel_cls.call_args.kwargs
     assert kwargs["socket_timeout"] == kwargs["sentinel_kwargs"]["socket_timeout"] == 0.5
-    assert kwargs["sentinel_kwargs"]["password"] == "pw"
+    assert kwargs["password"] == kwargs["sentinel_kwargs"]["password"] == "pw"
     assert _never_retries(kwargs["retry"])
     assert _never_retries(kwargs["sentinel_kwargs"]["retry"])
 

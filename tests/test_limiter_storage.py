@@ -18,6 +18,7 @@ from unittest.mock import patch
 import pytest
 
 _STRONG = "x" * 40
+_RESERVED_CHARS = "p@ss:w/rd%+"
 
 
 @pytest.fixture()
@@ -61,34 +62,43 @@ def test_storage_uri_uses_sentinel_scheme_in_cluster(monkeypatch):
     )
 
 
-def test_storage_uri_embeds_password_for_authed_sentinels(monkeypatch):
-    """A password-protected Sentinel deployment must put the password in the URI.
-
-    Without it, the limits library builds an unauthenticated Sentinel client,
-    discovery hits NOAUTH, and every rate-limited request 500s. The password
-    lands in the userinfo so limits threads it into both the sentinel-query and
-    data-node connections.
-    """
+def _authed_sentinel_env(monkeypatch, password):
     monkeypatch.setenv("REDIS_SENTINELS", "redis.fmi-codes.svc.cluster.local:26379")
     monkeypatch.setenv("REDIS_MASTER_NAME", "mymaster")
-    monkeypatch.setenv("REDIS_PASSWORD", "s3cr3t")
+    monkeypatch.setenv("REDIS_PASSWORD", password)
     monkeypatch.delenv("REDIS_URL", raising=False)
-    from app.services.redis_client import build_limiter_storage_uri
 
-    assert build_limiter_storage_uri() == (
-        "redis+sentinel://:s3cr3t@redis.fmi-codes.svc.cluster.local:26379/mymaster"
+
+@pytest.mark.parametrize("password", ["s3cr3t", _RESERVED_CHARS])
+def test_the_password_rides_in_the_options_not_the_uri(monkeypatch, password):
+    """Without the password the limits library builds an unauthenticated Sentinel client,
+    discovery hits NOAUTH and the limiter sits on its in-memory fallback. It goes raw into
+    the options for both the sentinel-query and the data-node connections."""
+    _authed_sentinel_env(monkeypatch, password)
+    from app.services.redis_client import (
+        build_limiter_storage_options,
+        build_limiter_storage_uri,
     )
 
-
-def test_storage_uri_url_encodes_password_special_chars(monkeypatch):
-    """A password with URI-reserved characters must be percent-encoded so the
-    scheme stays parseable (e.g. '@' or ':' would otherwise corrupt the authority)."""
-    monkeypatch.setenv("REDIS_SENTINELS", "redis.fmi-codes.svc.cluster.local:26379")
-    monkeypatch.setenv("REDIS_MASTER_NAME", "mymaster")
-    monkeypatch.setenv("REDIS_PASSWORD", "p@ss:w/rd")
-    monkeypatch.delenv("REDIS_URL", raising=False)
-    from app.services.redis_client import build_limiter_storage_uri
-
     assert build_limiter_storage_uri() == (
-        "redis+sentinel://:p%40ss%3Aw%2Frd@redis.fmi-codes.svc.cluster.local:26379/mymaster"
+        "redis+sentinel://redis.fmi-codes.svc.cluster.local:26379/mymaster"
     )
+    options = build_limiter_storage_options()
+    assert options["password"] == options["sentinel_kwargs"]["password"] == password
+
+
+def test_the_limiter_authenticates_with_the_raw_password(monkeypatch):
+    """limits reads a password in the URI without percent-decoding it, so a percent-encoded
+    one reached Redis as 'p%40ss...' and failed auth. Building the storage contacts nothing."""
+    from limits.storage import storage_from_string
+
+    _authed_sentinel_env(monkeypatch, _RESERVED_CHARS)
+    from app.services.redis_client import (
+        build_limiter_storage_options,
+        build_limiter_storage_uri,
+    )
+
+    storage = storage_from_string(build_limiter_storage_uri(), **build_limiter_storage_options())
+    assert storage.sentinel.sentinel_kwargs["password"] == _RESERVED_CHARS
+    assert storage.storage.connection_pool.connection_kwargs["password"] == _RESERVED_CHARS
+    assert storage.storage_slave.connection_pool.connection_kwargs["password"] == _RESERVED_CHARS

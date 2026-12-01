@@ -61,6 +61,65 @@ jobs:
           REDIS_URL: redis://localhost:6379
         run: pytest tests/e2e/ -v
 
+  redis-sentinel:
+    name: Redis Sentinel
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Live Sentinel tests
+        run: docker compose -f tests/sentinel/compose.yaml run --rm -T tests
+
+      - name: Every live test ran and passed
+        run: |
+          python3 - <<'EOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          expected = {
+              "test_every_node_and_sentinel_refuses_a_missing_or_wrong_password",
+              "test_the_app_client_sets_and_gets_through_the_master",
+              "test_a_limiter_hit_lands_on_the_master",
+              "test_redis_status_is_ok",
+              "test_a_planned_failover_moves_the_same_client_and_limiter",
+              "test_a_stopped_master_moves_the_same_client_and_limiter",
+          }
+          passed, bad = set(), []
+          for case in ET.parse("tests/sentinel/results/junit.xml").iter("testcase"):
+              outcome = [child.tag for child in case if child.tag in ("failure", "error", "skipped")]
+              if outcome:
+                  bad.append(f"{case.get('name')}: {outcome[0]}")
+              else:
+                  passed.add(case.get("name"))
+          missing = sorted(expected - passed)
+          for line in bad + [f"{name}: did not pass" for name in missing]:
+              print(line)
+          sys.exit(1 if bad or missing else 0)
+          EOF
+
+      # --no-deps: the first run stopped the master, so waiting on its health gate is a race.
+      - name: An unreachable stack fails the tests instead of skipping them
+        run: |
+          rc=0
+          out=$(docker compose -f tests/sentinel/compose.yaml run --rm -T --no-deps \
+            -e REDIS_SENTINELS=nowhere:26379 -e SENTINEL_WAIT_SECONDS=3 \
+            -e PYTEST_ADDOPTS="-k test_the_app_client_sets_and_gets_through_the_master" \
+            tests 2>&1) || rc=$?
+          echo "$out"
+          [ "$rc" -eq 1 ] || { echo "expected pytest to exit 1, got $rc" >&2; exit 1; }
+          grep -q "Sentinel stack unreachable" <<< "$out" \
+            || { echo "the fixture's unreachable message is missing" >&2; exit 1; }
+
+      - name: Stack logs
+        if: failure()
+        run: docker compose -f tests/sentinel/compose.yaml logs
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f tests/sentinel/compose.yaml down -v
+
   lint:
     name: Lint
     runs-on: ubuntu-latest

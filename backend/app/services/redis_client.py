@@ -29,7 +29,7 @@ import random as _random
 import threading
 import time
 from collections.abc import Callable
-from urllib.parse import quote, urlparse, urlunparse
+from urllib.parse import urlparse, urlunparse
 
 from redis.backoff import NoBackoff
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -396,21 +396,18 @@ def redis_status() -> str:
 def build_limiter_storage_uri() -> str:
     """Build the Flask-Limiter storage_uri from the same Redis config.
 
-    The `limits` library (Flask-Limiter's backend) natively understands the
-    `redis+sentinel://:password@host:port,host2:port2/master_name` scheme. It
-    threads the userinfo password into BOTH the sentinel-query connections and
-    the data-node connections, so a password-protected Sentinel deployment
-    authenticates correctly. Returns "memory://" when Redis is disabled so local
-    dev without Redis still rate-limits per-process.
+    Sentinel mode gives `redis+sentinel://host:port,host2:port2/master_name` with no
+    password: `limits` reads a userinfo password without percent-decoding it, so any
+    password with a reserved character would fail auth and leave the limiter on its
+    in-memory fallback. build_limiter_storage_options() carries the password instead.
+    Returns "memory://" when Redis is disabled so local dev without Redis still
+    rate-limits per-process.
     """
-    redis_password = os.environ.get("REDIS_PASSWORD", "").strip() or None
-
     sentinel = _sentinel_config()
     if sentinel:
         hosts, master_name = sentinel
         host_list = ",".join(f"{h}:{p}" for h, p in hosts)
-        userinfo = f":{quote(redis_password, safe='')}@" if redis_password else ""
-        return f"redis+sentinel://{userinfo}{host_list}/{master_name}"
+        return f"redis+sentinel://{host_list}/{master_name}"
 
     redis_url = os.environ.get("REDIS_URL", "").strip()
     if redis_url:
@@ -420,11 +417,14 @@ def build_limiter_storage_uri() -> str:
 
 
 def build_limiter_storage_options() -> dict:
-    """Timeouts and no retries for the limiter's Redis connections.
+    """Timeouts, no retries and REDIS_PASSWORD for the limiter's Redis connections, as
+    _build_client gives the app's client.
 
-    Without them redis-py waits on a stalled Redis forever, and the limiter's in-memory
-    fallback never starts, since only an error starts it. Sentinel mode needs them twice:
-    on the data connections and on the sentinel-query connections.
+    Without the timeouts redis-py waits on a stalled Redis forever, and the limiter's
+    in-memory fallback never starts, since only an error starts it. Sentinel mode needs
+    all of it twice: on the data connections and on the sentinel-query connections. The
+    password is passed raw here, never in the URI (see build_limiter_storage_uri); a
+    password inside REDIS_URL still wins over it, as redis-py's from_url decides.
     """
     sentinel = _sentinel_config()
     if not sentinel and not os.environ.get("REDIS_URL", "").strip():
@@ -435,6 +435,9 @@ def build_limiter_storage_options() -> dict:
         "socket_connect_timeout": connect_timeout,
         "retry": _no_retry(),
     }
+    redis_password = os.environ.get("REDIS_PASSWORD", "").strip() or None
+    if redis_password:
+        options["password"] = redis_password
     if sentinel:
         options["sentinel_kwargs"] = dict(options)
     return options

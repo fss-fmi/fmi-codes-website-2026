@@ -637,7 +637,7 @@ def test_the_limiters_redis_connections_carry_the_timeouts(app):
 
 
 def test_the_limiters_sentinel_connections_carry_the_timeouts(monkeypatch):
-    """CI has no Sentinel (#24); building the storage contacts nothing."""
+    """Building the storage contacts nothing; tests/test_sentinel_live.py runs a live one."""
     monkeypatch.setenv("REDIS_SENTINELS", "s1:26379")
     monkeypatch.setenv("REDIS_MASTER_NAME", "mymaster")
     monkeypatch.setenv("SECRET_KEY", "x" * 40)
