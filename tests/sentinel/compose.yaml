@@ -12,6 +12,19 @@ x-redis: &redis
   environment:
     REDISCLI_AUTH: *password
 
+# A node's container outlives its redis-server, so after the tests SHUTDOWN a master its host
+# name still resolves. Once a container exits, Docker DNS takes 5 s to fail
+# each lookup of its name, and Sentinel's blocking lookups put every sentinel into TILT mode,
+# where it never fails over.
+x-node: &node
+  <<: *redis
+  init: true
+  entrypoint:
+    - sh
+    - -c
+    - 'docker-entrypoint.sh "$$@"; while :; do sleep 1; done'
+    - node
+
 x-replica-health: &replica-health
   test:
     - CMD-SHELL
@@ -56,7 +69,7 @@ services:
   # No restart policy: after the live tests SHUTDOWN the master it must stay down, since a
   # restart would bring it back as an empty master.
   redis-master:
-    <<: *redis
+    <<: *node
     command:
       - redis-server
       - --requirepass
@@ -72,7 +85,7 @@ services:
       retries: 30
 
   redis-replica-1:
-    <<: *redis
+    <<: *node
     command:
       - redis-server
       - --requirepass
@@ -90,7 +103,7 @@ services:
     healthcheck: *replica-health
 
   redis-replica-2:
-    <<: *redis
+    <<: *node
     command:
       - redis-server
       - --requirepass
