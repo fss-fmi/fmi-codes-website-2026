@@ -12,6 +12,10 @@ reachable.  To run them:
 
     # Or point at a different DB:
     TEST_DATABASE_URL=postgresql://user:pw@host/testdb pytest tests/e2e/
+
+Importing this module lowers bcrypt to cost 4 (its minimum) for the whole pytest process.
+Production keeps cost 12; a cost-12 hash took ~0.27 s on the CI runner, three quarters of the
+E2E run.
 """
 
 import os
@@ -28,6 +32,16 @@ from psycopg2.extras import RealDictCursor
 # ── Path bootstrap ─────────────────────────────────────────────────────────
 BACKEND_DIR = Path(__file__).parent.parent.parent / "backend"
 sys.path.insert(0, str(BACKEND_DIR))
+
+# ── bcrypt cost ────────────────────────────────────────────────────────────
+from app.services import auth_service
+
+auth_service.BCRYPT_ROUNDS = 4
+# The login route hashes its timing dummy on import; redo it if that already happened.
+if "app.routes.auth" in sys.modules:
+    sys.modules["app.routes.auth"]._DUMMY_HASH = auth_service.hash_password(
+        "__timing_dummy__", shed=False
+    )
 
 # ── DB constants ───────────────────────────────────────────────────────────
 _DEFAULT_TEST_DB = "postgresql://postgres:postgres@localhost:5432/fmi_hackathon_2026_test"

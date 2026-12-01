@@ -143,6 +143,16 @@ class TestRegistration:
         rv = register(client, 1, seeds)
         assert "password_hash" not in rv.get_data(as_text=True)
 
+    def test_the_suite_hashes_at_cost_4(self, client, seeds, db_conn):
+        """The conftest's cost-4 override reaches the stored hash and the login dummy."""
+        from app.routes import auth
+
+        assert register(client, 1, seeds).status_code == 201
+        with db_conn.cursor() as cur:
+            cur.execute("SELECT password_hash FROM participants WHERE email = 'user1@e2e.test'")
+            assert cur.fetchone()["password_hash"].startswith("$2b$04$")
+        assert auth._DUMMY_HASH.startswith("$2b$04$")
+
     def test_whitespace_trimmed_from_email(self, client, seeds):
         """Registration must normalise email to lowercase + stripped."""
         rv = register(client, 1, seeds, email="  User1@E2E.TEST  ")
