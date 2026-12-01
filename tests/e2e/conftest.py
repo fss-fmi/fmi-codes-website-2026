@@ -13,6 +13,10 @@ reachable.  To run them:
     # Or point at a different DB:
     TEST_DATABASE_URL=postgresql://user:pw@host/testdb pytest tests/e2e/
 
+    # In parallel, as CI runs it: each worker creates its own <db>_gwN, so the
+    # user needs CREATEDB.
+    pytest tests/e2e/ -n 4
+
 Importing this module lowers bcrypt to cost 4 (its minimum) for the whole pytest process.
 Production keeps cost 12; a cost-12 hash took ~0.27 s on the CI runner, three quarters of the
 E2E run.
@@ -23,10 +27,12 @@ import sys
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import flask
 import psycopg2
 import pytest
+from psycopg2 import sql
 from psycopg2.extras import RealDictCursor
 
 # ── Path bootstrap ─────────────────────────────────────────────────────────
@@ -76,16 +82,37 @@ ADMIN_PW = "test-admin-pw!"
 
 @pytest.fixture(scope="session")
 def db_url():
-    """Skip every test in this directory if Postgres is unreachable."""
+    """Skip every test in this directory if Postgres is unreachable.
+
+    Under pytest-xdist each worker gets its own database, `<base>_gwN`, dropped and created
+    again on every run so no state or stale schema survives. Creating it never skips: a
+    failure there raises, or every E2E test would pass by skipping.
+    """
     try:
-        conn = psycopg2.connect(TEST_DB_URL, connect_timeout=3, cursor_factory=RealDictCursor)
-        conn.close()
+        conn = psycopg2.connect(TEST_DB_URL, connect_timeout=3)
     except Exception as exc:
         pytest.skip(
             f"Test PostgreSQL not reachable ({exc}).\n"
             "Set TEST_DATABASE_URL or start PostgreSQL to run E2E tests."
         )
-    return TEST_DB_URL
+    worker = os.environ.get("PYTEST_XDIST_WORKER")
+    if not worker:
+        conn.close()
+        return TEST_DB_URL
+    try:
+        parts = urlsplit(TEST_DB_URL)
+        if parts.scheme not in ("postgresql", "postgres"):
+            raise ValueError("TEST_DATABASE_URL must be a postgresql:// URL to run with xdist")
+        name = f"{unquote(parts.path.lstrip('/'))}_{worker}"
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name))
+            )
+            cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+    finally:
+        conn.close()
+    return urlunsplit(parts._replace(path="/" + quote(name)))
 
 
 @pytest.fixture(scope="session")
