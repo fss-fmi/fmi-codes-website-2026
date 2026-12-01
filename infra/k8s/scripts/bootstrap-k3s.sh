@@ -265,7 +265,7 @@ cat <<EOF
 Next steps:
   - kubectl config current-context   # confirm it points at the new cluster
   - kubectl get pods -A              # sanity check core k3s pods are Running
-  - Move on to Phase 2 (#27): Postgres + Redis Sentinel via Helm, into the '$NAMESPACE' namespace
+  - Move on to Phase 2 (#27): Postgres + Redis Sentinel with deploy-stateful.sh, into the '$NAMESPACE' namespace
 EOF
 
 if [ -n "$STALE_POD_MTU" ]; then

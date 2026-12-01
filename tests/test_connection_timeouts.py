@@ -16,7 +16,7 @@ from app import database
 from database import migrate
 from psycopg2.extensions import TRANSACTION_STATUS_IDLE, make_dsn, parse_dsn
 
-from tests.k8s_manifests import K8S, ROOT
+from tests.k8s_manifests import K8S, ROOT, STATEFUL_OVERLAYS
 
 EXPECTED = {
     "connect_timeout": 5,
@@ -26,10 +26,7 @@ EXPECTED = {
     "keepalives_count": 3,
     "tcp_user_timeout": 10_000,
 }
-POSTGRES_VALUES = {
-    "prod": K8S / "helm-values" / "postgresql-values.yaml",
-    "staging": K8S / "overlays" / "staging" / "postgresql-values.yaml",
-}
+POSTGRES_CONF = {env: STATEFUL_OVERLAYS / env / "postgresql.conf" for env in ("prod", "staging")}
 SERVER_SETTINGS = {
     "tcp_keepalives_idle": "keepalives_idle",
     "tcp_keepalives_interval": "keepalives_interval",
@@ -99,18 +96,16 @@ def test_the_options_win_over_the_same_keys_in_the_url():
 
 
 def _server_settings(path):
-    block = re.search(
-        r"^  extendedConfiguration: \|\n((?:    .*\n)+)", path.read_text(encoding="utf-8"), re.M
-    )
-    assert block, f"extendedConfiguration not found in {path.relative_to(ROOT)}"
-    return dict(re.findall(r"^    (\w+) = (\S+)$", block[1], re.M))
+    settings = dict(re.findall(r"^(\w+) = (\S+)$", path.read_text(encoding="utf-8"), re.M))
+    assert settings, f"no settings in {path.relative_to(ROOT)}"
+    return settings
 
 
 @pytest.mark.parametrize("env", ["prod", "staging"])
 def test_postgres_mirrors_the_tcp_options(env):
     """The server side frees a dead client's locks (advisory lock 1 included) as fast as the
     backend notices a dead server."""
-    settings = _server_settings(POSTGRES_VALUES[env])
+    settings = _server_settings(POSTGRES_CONF[env])
     for server, client in SERVER_SETTINGS.items():
         assert settings.get(server) == str(EXPECTED[client]), f"{env}: {server}"
 

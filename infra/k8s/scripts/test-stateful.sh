@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# CI's Stateful tier job: deploys the staging stateful tier with deploy-stateful.sh on a
+# throwaway k3d cluster and proves it works. Postgres: the app role owns everything and every
+# login needs the right password; Redis: one master that every sentinel names, a real failover,
+# a full stop and start; then rotate-datastore-password.sh db, db-admin and redis end to end.
+# Destructive (it stops Redis and changes passwords), so it refuses any context but k3d's.
+
+set -euo pipefail
+
+ENV=staging
+READY_TIMEOUT="${READY_TIMEOUT:-300}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+K8S_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$K8S_DIR/../.." && pwd)"
+# shellcheck source=lib/stateful.sh
+. "$SCRIPT_DIR/lib/stateful.sh"
+OVERLAY="$(stateful_overlay "$K8S_DIR" "$ENV")"
+NS="$(stateful_namespace "$OVERLAY")"
+DB="$(stateful_db_setting "$OVERLAY" APP_DB_NAME)"
+DB_USER="$(stateful_db_setting "$OVERLAY" APP_DB_USER)"
+MASTER_SET="$(stateful_master_set "$K8S_DIR")"
+HEADLESS="redis-headless.$NS.svc.cluster.local"
+NODES=(redis-node-0 redis-node-1 redis-node-2)
+
+log() { printf '\n\033[1;32m==> %s\033[0m\n' "$1"; }
+die() { echo "FAIL: $1" >&2; exit 1; }
+ok() { echo "  ok  $1"; }
+
+context="$(kubectl config current-context)"
+case "$context" in
+  k3d-*) ;;
+  *) die "refusing to run against context '$context': only a throwaway k3d cluster" ;;
+esac
+
+secret() {
+  kubectl -n "$NS" get secret "$1" -o "jsonpath={.data.$2}" | base64 -d
+}
+
+# $1 password, $2 user, $3 database, $4 host (the socket directory or an address), $5 SQL.
+# The password is stdin's first line, never an argument.
+psql_at() {
+  local pw="$1"; shift
+  # shellcheck disable=SC2016 # expands in the pod's shell
+  printf '%s\n' "$pw" | kubectl -n "$NS" exec -i postgres-0 -c postgresql -- bash -c \
+    'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -X -v ON_ERROR_STOP=1 -tA -U "$1" -d "$2" -h "$3" -c "$4"' \
+    _ "$@"
+}
+
+# $1 pod, $2 container, then redis-cli arguments; the container's REDISCLI_AUTH logs in.
+rcli() {
+  local pod="$1" container="$2"; shift 2
+  kubectl -n "$NS" exec "$pod" -c "$container" -- redis-cli "$@" | tr -d '\r'
+}
+
+role() { rcli "$1" redis role | head -n 1; }
+
+# The master as the sentinel in $1 names it
+named_master() { rcli "$1" sentinel -p 26379 sentinel get-master-addr-by-name "$MASTER_SET" | head -n 1; }
+
+# $1 pod, $2 field of `SENTINEL MASTER`
+sentinel_field() {
+  rcli "$1" sentinel -p 26379 sentinel master "$MASTER_SET" | awk -v f="$2" 'prev == f { print; exit } { prev = $0 }'
+}
+
+# $1 seconds, $2 what failed, then the command that must succeed
+wait_for() {
+  local seconds="$1" what="$2"; shift 2
+  for _ in $(seq 1 "$seconds"); do
+    if "$@" >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  die "$what (waited ${seconds}s)"
+}
+
+# $1 is master, the other nodes replicate from it, and every sentinel names it, sees both
+# replicas and both other sentinels, and can reach quorum.
+cluster_settled() {
+  local master="$1" pod info
+  [ "$(role "$master")" = "master" ] || return 1
+  for pod in "${NODES[@]}"; do
+    if [ "$pod" != "$master" ]; then
+      [ "$(role "$pod")" = "slave" ] || return 1
+      info="$(rcli "$pod" redis info replication)"
+      grep -qx "master_host:$master.$HEADLESS" <<< "$info" || return 1
+      grep -qx 'master_link_status:up' <<< "$info" || return 1
+    fi
+    [ "$(named_master "$pod")" = "$master.$HEADLESS" ] || return 1
+    [ "$(sentinel_field "$pod" num-slaves)" = 2 ] || return 1
+    [ "$(sentinel_field "$pod" num-other-sentinels)" = 2 ] || return 1
+    rcli "$pod" sentinel -p 26379 sentinel ckquorum "$MASTER_SET" | grep -q '^OK 3 usable' || return 1
+  done
+}
+
+# Sentinel learns a replica's priority from INFO, every 10 s: $1 is what every sentinel must
+# have seen for redis-node-1.
+priority_seen() {
+  local pod
+  for pod in "${NODES[@]}"; do
+    rcli "$pod" sentinel -p 26379 sentinel replicas "$MASTER_SET" \
+      | awk -v host="redis-node-1.$HEADLESS" -v want="$1" '
+          prev == "ip" { ip = $0 }
+          prev ~ /^(slave|replica)-priority$/ && ip == host { found = ($0 == want) }
+          { prev = $0 }
+          END { exit !found }' || return 1
+  done
+}
+
+# Every remaining sentinel names the same master, other than redis-node-2, and it says so.
+failed_over() {
+  local master
+  master="$(named_master redis-node-0)"
+  case "$master" in redis-node-[01]."$HEADLESS") ;; *) return 1 ;; esac
+  [ "$(named_master redis-node-1)" = "$master" ] || return 1
+  [ "$(role "${master%%.*}")" = "master" ]
+}
+
+# $1 pod to write from, $2 key, $3 replicas that must acknowledge it. Asks the redis Service's
+# sentinels for the master, as the app does.
+write_via_sentinel() {
+  # shellcheck disable=SC2016 # expands in the pod's shell
+  kubectl -n "$NS" exec "$1" -c redis -- sh -c '
+    master="$(redis-cli -h redis -p 26379 sentinel get-master-addr-by-name "$0" | head -n 1)"
+    [ "$(redis-cli -h "$master" set "$1" written)" = OK ] || exit 1
+    [ "$(redis-cli -h "$master" wait "$2" 10000)" -ge "$2" ]' "$MASTER_SET" "$2" "$3"
+}
+
+has_key() { [ "$(rcli "$1" redis get "$2")" = "written" ]; }
+
+pod_uids() {
+  kubectl -n "$NS" get pods -l 'app.kubernetes.io/instance in (postgres,redis)' \
+    -o jsonpath='{range .items[*]}{.metadata.name}={.metadata.uid} {end}'
+}
+
+setting() {
+  psql_at "$app_pw" "$DB_USER" "$DB" 127.0.0.1 "SELECT setting FROM pg_settings WHERE lower(name) = '$1'"
+}
+
+log "Deploying the $ENV stateful tier"
+ENV="$ENV" bash "$SCRIPT_DIR/deploy-stateful.sh"
+before="$(pod_uids)"
+ENV="$ENV" bash "$SCRIPT_DIR/deploy-stateful.sh" >/dev/null
+[ "$(pod_uids)" = "$before" ] || die "a second deploy-stateful.sh run restarted pods"
+ok "a second run changes nothing"
+
+log "Postgres: ownership, settings and passwords"
+app_pw="$(secret fmi-codes-db password)"
+admin_pw="$(secret fmi-codes-db postgres-password)"
+socket=/var/run/postgresql
+service="postgres.$NS.svc.cluster.local"
+
+tables="$(grep -ciE '^[[:space:]]*CREATE TABLE' "$REPO_ROOT/backend/database/schema.sql")"
+[ "$tables" -gt 0 ] || die "no CREATE TABLE in schema.sql"
+as_app() { psql_at "$app_pw" "$DB_USER" "$DB" "$socket" "$1"; }
+[ "$(as_app "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")" = "$tables" ] \
+  || die "expected $tables tables"
+[ "$(as_app "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tableowner <> current_user")" = 0 ] \
+  || die "a table is not owned by $DB_USER"
+[ "$(as_app "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND pg_get_userbyid(p.proowner) <> current_user")" = 0 ] \
+  || die "a function is not owned by $DB_USER"
+[ "$(as_app "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()")" = "$DB_USER" ] \
+  || die "$DB is not owned by $DB_USER"
+[ "$(as_app "SELECT rolsuper OR rolcreatedb OR rolcreaterole FROM pg_roles WHERE rolname = current_user")" = f ] \
+  || die "$DB_USER has superuser, CREATEDB or CREATEROLE"
+ok "$DB_USER owns $DB, its $tables tables and its functions, with no extra role rights"
+
+for host in "$socket" 127.0.0.1 "$service"; do
+  [ "$(psql_at "$app_pw" "$DB_USER" "$DB" "$host" 'SELECT 1')" = 1 ] || die "$DB_USER can't log in on $host"
+  [ "$(psql_at "$admin_pw" postgres postgres "$host" 'SELECT 1')" = 1 ] || die "postgres can't log in on $host"
+  for user in "$DB_USER" postgres; do
+    if out="$(psql_at wrong-password "$user" postgres "$host" 'SELECT 1' 2>&1)"; then
+      die "$user logged in on $host with a wrong password"
+    fi
+    grep -q 'password authentication failed' <<< "$out" || die "unexpected error for $user on $host: $out"
+  done
+done
+ok "the right passwords log in and wrong ones are refused on the socket, 127.0.0.1 and the Service"
+
+# shellcheck disable=SC2016 # expands in the pod's shell
+initdb_conf="$(kubectl -n "$NS" exec postgres-0 -c postgresql -- sh -c 'cat "$PGDATA/postgresql.conf"')"
+missing="$(comm -23 <(grep -oE '^[a-z_]+' <<< "$initdb_conf" | sort -u) \
+  <(grep -oE '^[a-z_]+' "$OVERLAY/postgresql.conf" | sort -u))"
+[ -z "$missing" ] || die "initdb sets settings the overlay's postgresql.conf lacks: $missing"
+for pair in "config_file=/etc/postgresql/postgresql.conf" "max_connections=150" "listen_addresses=*" \
+  "tcp_user_timeout=10000" "tcp_keepalives_idle=30" "timezone=Etc/UTC" "password_encryption=scram-sha-256"; do
+  [ "$(setting "${pair%%=*}")" = "${pair#*=}" ] || die "${pair%%=*} is not ${pair#*=}"
+done
+ok "the server runs on the overlay's settings, which cover everything initdb would have set"
+
+log "Redis: one master, every sentinel agrees, auth everywhere"
+wait_for 120 "the sentinels never settled on redis-node-0" cluster_settled redis-node-0
+ok "redis-node-0 is master, both replicas linked, all three sentinels name it with quorum"
+for pod in "${NODES[@]}"; do
+  for port in 6379 26379; do
+    out="$(kubectl -n "$NS" exec "$pod" -c redis -- env REDISCLI_AUTH=wrong-password redis-cli -p "$port" ping 2>&1 || true)"
+    grep -q 'WRONGPASS\|invalid password' <<< "$out" || die "$pod:$port took a wrong password: $out"
+    out="$(kubectl -n "$NS" exec "$pod" -c redis -- env -u REDISCLI_AUTH redis-cli -p "$port" ping 2>&1 || true)"
+    grep -q 'NOAUTH' <<< "$out" || die "$pod:$port answered without a password: $out"
+  done
+done
+ok "every node and sentinel refuses a missing or wrong password"
+write_via_sentinel redis-node-1 stateful-ci:first 2 || die "a write through Sentinel failed"
+for pod in "${NODES[@]}"; do has_key "$pod" stateful-ci:first || die "$pod lacks the write"; done
+ok "a write through Sentinel reached the master and both replicas"
+
+log "Redis: the master stops and stays down"
+# The StatefulSet recreates any other pod within seconds, before Sentinel's 5 s down-after, so
+# only the highest ordinal can stay down: move the master there first (redis-node-1 opts out).
+rcli redis-node-1 redis config set replica-priority 0 >/dev/null
+wait_for 60 "the sentinels never saw redis-node-1's priority 0" priority_seen 0
+rcli redis-node-0 sentinel -p 26379 sentinel failover "$MASTER_SET" >/dev/null
+wait_for 120 "the planned failover never settled on redis-node-2" cluster_settled redis-node-2
+rcli redis-node-1 redis config set replica-priority 100 >/dev/null
+write_via_sentinel redis-node-0 stateful-ci:second 2 || die "a write after the planned failover failed"
+kubectl -n "$NS" scale statefulset redis-node --replicas=2 >/dev/null
+kubectl -n "$NS" wait --for=delete pod/redis-node-2 --timeout=120s >/dev/null
+wait_for 90 "no failover after redis-node-2 stopped" failed_over
+new_master="$(named_master redis-node-0)"
+new_master="${new_master%%.*}"
+ok "with redis-node-2 gone the sentinels promoted $new_master"
+has_key "$new_master" stateful-ci:second || die "the promoted master lost the last write"
+write_via_sentinel redis-node-0 stateful-ci:third 1 || die "a write to the promoted master failed"
+kubectl -n "$NS" scale statefulset redis-node --replicas=3 >/dev/null
+kubectl -n "$NS" rollout status statefulset/redis-node --timeout="${READY_TIMEOUT}s" >/dev/null
+wait_for 120 "redis-node-2 never rejoined as a replica of $new_master" cluster_settled "$new_master"
+wait_for 30 "redis-node-2 never caught up" has_key redis-node-2 stateful-ci:third
+ok "redis-node-2 came back as a replica of $new_master and caught up"
+
+log "Redis: a full stop and start"
+kubectl -n "$NS" scale statefulset redis-node --replicas=0 >/dev/null
+for pod in "${NODES[@]}"; do
+  kubectl -n "$NS" wait --for=delete "pod/$pod" --timeout=120s >/dev/null 2>&1 || true
+done
+kubectl -n "$NS" scale statefulset redis-node --replicas=3 >/dev/null
+kubectl -n "$NS" rollout status statefulset/redis-node --timeout="${READY_TIMEOUT}s" >/dev/null
+wait_for 120 "after a full restart redis-node-0 is not the agreed master" cluster_settled redis-node-0
+has_key redis-node-0 stateful-ci:third || die "the data did not survive the restart"
+ok "redis-node-0 came back as master with its data, replicas linked, sentinels agreed"
+
+log "Password rotation, end to end"
+for target in db db-admin redis; do
+  ENV="$ENV" bash "$SCRIPT_DIR/rotate-datastore-password.sh" "$target"
+  ok "rotate-datastore-password.sh $target"
+done
+new_app_pw="$(secret fmi-codes-db password)"
+[ "$new_app_pw" != "$app_pw" ] || die "the app password did not change"
+[ "$(psql_at "$new_app_pw" "$DB_USER" "$DB" "$service" 'SELECT 1')" = 1 ] \
+  || die "the rotated app password doesn't log in over the Service"
+wait_for 120 "the sentinels did not settle after the Redis rotation" cluster_settled redis-node-0
+write_via_sentinel redis-node-2 stateful-ci:rotated 2 || die "a write through Sentinel failed after the rotation"
+ok "the new passwords work for Postgres over the Service and for Redis through Sentinel"
+
+log "All stateful tier checks passed"

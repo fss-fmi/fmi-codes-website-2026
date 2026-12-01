@@ -53,7 +53,7 @@ Anything here that restarts something is done now, not on the day.
 - **The load test passed on the prod machine.** Its staging, in the test window that
   [Run it on staging](../testing.md#run-it-on-staging) describes, then the revert.
 - **Prod Postgres allows 250 connections.** `deploy-stateful.sh` applies it and restarts
-  Postgres, which is why it happens days before
+  Postgres when it changed, which is why it happens days before
   ([Stateful tier](index.md#2--stateful-tier-postgres--redis-sentinel)):
 
   ```bash
@@ -184,10 +184,10 @@ restart after the rush waits for that.
   ([Change a config value](index.md#change-a-config-value), #187). The one exception is the
   scale lever below, which suspends Flux first.
 - **No rollouts during the rush.** No promote, no `apply-config.sh`, no `rotate-secret.sh`, no
-  `deploy-stateful.sh`, no restart. Each one rolls the backend, and under load more draining
-  pods hold their connections at once than the budget counts
-  ([Rollouts](../deployment.md#rollouts)). That rules out every config change, rate limits
-  included, until the rush is over.
+  restart. Each one rolls the backend, and under load more draining pods hold their
+  connections at once than the budget counts ([Rollouts](../deployment.md#rollouts)). That
+  rules out every config change, rate limits included, until the rush is over. No
+  `deploy-stateful.sh` either: when the stateful manifests changed it restarts Postgres or Redis.
 - **Mission Control switches are always safe.** They take effect on the next request in every
   pod and need no deploy ([Feature flags during the event](../deployment.md#feature-flags-during-the-event)).
 - **A git change takes about 10 minutes to reach prod:** the PR's CI (about 4 minutes), the

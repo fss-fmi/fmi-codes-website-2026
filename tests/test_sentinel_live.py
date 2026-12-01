@@ -3,7 +3,7 @@ stack of 1 master, 2 replicas and 3 sentinels, through a planned failover and a 
 
 The live tests run only in CI's Redis Sentinel job (tests/sentinel/compose.yaml) and skip
 anywhere else. The shape guard at the end runs in the unit suite too and keeps that stack in
-step with the cluster's Helm values.
+step with the cluster's Redis manifests (infra/k8s/stateful).
 
 Sentinel commands are read raw, over RESP2 with no response callbacks: CI installs the latest
 redis-py, whose defaults (RESP3 in 8.2, callbacks keyed on "SENTINEL <subcommand>" that turn
@@ -29,7 +29,7 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 from redis.retry import Retry
 
 import redis
-from tests.k8s_manifests import ROOT, patches_for
+from tests.k8s_manifests import K8S, ROOT, STATEFUL_OVERLAYS, patches_for
 
 LIVE = os.environ.get("LIVE_SENTINEL_TESTS") == "1"
 UNREACHABLE = "Sentinel stack unreachable"
@@ -44,11 +44,9 @@ LIMIT = parse("5/minute")
 
 COMPOSE = ROOT / "tests" / "sentinel" / "compose.yaml"
 SENTINEL_CONF = ROOT / "redis" / "sentinel.conf"
-HELM_VALUES = (
-    ROOT / "infra" / "k8s" / "helm-values" / "redis-values.yaml",
-    ROOT / "infra" / "k8s" / "overlays" / "staging" / "redis-values.yaml",
-)
-BACKEND_CONFIG = ROOT / "infra" / "k8s" / "base" / "app" / "backend.yaml"
+REDIS_MANIFEST = K8S / "stateful" / "base" / "redis.yaml"
+REDIS_SCRIPTS = K8S / "stateful" / "base"
+BACKEND_CONFIG = K8S / "base" / "app" / "backend.yaml"
 
 _DEFAULT = object()
 
@@ -295,32 +293,13 @@ class TestLiveSentinel:
 # --- Shape guard: the CI stack must stay the cluster's shape ---
 
 
-def _scalar(text, *path):
-    """The scalar at *path* in block-style YAML indented by 2, read line by line (CI's unit
-    job has no YAML parser)."""
-    depth = 0
-    for raw in text.splitlines():
-        line = raw.rstrip()
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip())
-        if depth and indent < 2 * depth:
-            break
-        if indent != 2 * depth:
-            continue
-        key, _, value = line.strip().partition(":")
-        if key != path[depth]:
-            continue
-        if depth == len(path) - 1:
-            return value.strip().strip("'\"")
-        depth += 1
-    raise AssertionError(f"{'.'.join(path)} not found")
-
-
-def _version(tag):
-    found = re.match(r"\d+\.\d+\.\d+", tag)
-    assert found, f"no X.Y.Z in {tag!r}"
-    return found[0]
+# The cluster's sentinel settings (redis-lib.sh) by their sentinel.conf option names.
+CLUSTER_SETTINGS = {
+    "quorum": "SENTINEL_QUORUM",
+    "down-after-milliseconds": "SENTINEL_DOWN_AFTER_MS",
+    "failover-timeout": "SENTINEL_FAILOVER_TIMEOUT_MS",
+    "parallel-syncs": "SENTINEL_PARALLEL_SYNCS",
+}
 
 
 def _sentinel_conf():
@@ -329,22 +308,23 @@ def _sentinel_conf():
     assert monitor, "no monitor line in redis/sentinel.conf"
     name = monitor[1]
     settings = {"quorum": monitor[2]}
-    for key, option in (
-        ("downAfterMilliseconds", "down-after-milliseconds"),
-        ("failoverTimeout", "failover-timeout"),
-        ("parallelSyncs", "parallel-syncs"),
-    ):
+    for option in ("down-after-milliseconds", "failover-timeout", "parallel-syncs"):
         found = re.search(rf"^sentinel {option} {name} (\d+)$", conf, re.M)
         assert found, f"no {option} for {name} in redis/sentinel.conf"
-        settings[key] = found[1]
+        settings[option] = found[1]
     return name, settings
+
+
+def _script(name):
+    return (REDIS_SCRIPTS / name).read_text(encoding="utf-8")
 
 
 def test_the_ci_sentinel_stack_matches_the_clusters_shape():
     compose = COMPOSE.read_text(encoding="utf-8")
-    images = set(re.findall(r"^\s+image:\s*(redis:\S+)$", compose, re.M))
-    assert len(images) == 1, images
-    version = _version(images.pop().partition(":")[2])
+    manifest = REDIS_MANIFEST.read_text(encoding="utf-8")
+    cluster_images = set(re.findall(r"^\s+image:\s*(\S+)$", manifest, re.M))
+    assert len(cluster_images) == 1, cluster_images
+    assert set(re.findall(r"^\s+image:\s*(redis:\S+)$", compose, re.M)) == cluster_images
     nodes = re.findall(r"^  (redis-(?:master|replica-\d+)):", compose, re.M)
     sentinels = re.findall(r"^  (sentinel-\d+):", compose, re.M)
     assert tuple(nodes) == NODES and tuple(sentinels) == SENTINELS
@@ -358,13 +338,27 @@ def test_the_ci_sentinel_stack_matches_the_clusters_shape():
         for patch in patches_for(env, "ConfigMap", "fmi-codes-backend-config"):
             assert "REDIS_MASTER_NAME" not in patch, f"{env} patches REDIS_MASTER_NAME"
 
-    for path in HELM_VALUES:
-        values = path.read_text(encoding="utf-8")
-        where = path.relative_to(ROOT)
-        assert _version(_scalar(values, "image", "tag")) == version, where
-        assert _version(_scalar(values, "sentinel", "image", "tag")) == version, where
-        assert _scalar(values, "auth", "enabled") == "true", where
-        assert _scalar(values, "sentinel", "masterSet") == name, where
-        assert int(_scalar(values, "replica", "replicaCount")) == len(NODES), where
-        for key, expected in settings.items():
-            assert _scalar(values, "sentinel", key) == expected, f"{where}: sentinel.{key}"
+    replicas = re.findall(r"^  replicas: (\d+)$", manifest, re.M)
+    assert replicas == [str(len(NODES))], replicas
+    for env in ("staging", "prod"):
+        for patch in patches_for(env, "StatefulSet", "redis-node", STATEFUL_OVERLAYS):
+            assert "replicas:" not in patch, f"{env} patches redis-node's replicas"
+    cluster = dict(re.findall(r"^([A-Z_]+)=(\S+)$", _script("redis-lib.sh"), re.M))
+    assert cluster["MASTER_SET"] == name
+    for option, variable in CLUSTER_SETTINGS.items():
+        assert cluster[variable] == settings[option], option
+
+    # Auth on: every node and sentinel takes its password from the Secret.
+    assert (
+        re.findall(
+            r"^ +- name: REDISCLI_AUTH\n +valueFrom:\n +secretKeyRef:\n +name: (\S+)\n +key: (\S+)$",
+            manifest,
+            re.M,
+        )
+        == [("fmi-codes-redis", "redis-password")] * 2
+    )
+    assert '"requirepass $password"' in _script("redis-start.sh")
+    assert '"masterauth $password"' in _script("redis-start.sh")
+    sentinel = _script("sentinel-start.sh")
+    assert '"requirepass $password"' in sentinel
+    assert '"sentinel auth-pass $MASTER_SET $password"' in sentinel

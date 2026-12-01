@@ -45,16 +45,18 @@ done
 [ -n "$TARGET" ] || { usage; exit 1; }
 
 case "$ENV" in
-  prod)    NAMESPACE="${NAMESPACE:-fmi-codes}"; VALUES_DIR="helm-values" ;;
-  staging) NAMESPACE="${NAMESPACE:-fmi-codes-staging}"; VALUES_DIR="overlays/staging" ;;
-  *)       die "ENV must be 'prod' or 'staging', got '$ENV'." ;;
+  prod|staging) ;;
+  *) die "ENV must be 'prod' or 'staging', got '$ENV'." ;;
 esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 K8S_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=lib/rollout.sh
 . "$SCRIPT_DIR/lib/rollout.sh"
-POSTGRES_VALUES="$K8S_DIR/$VALUES_DIR/postgresql-values.yaml"
-REDIS_VALUES="$K8S_DIR/$VALUES_DIR/redis-values.yaml"
+# shellcheck source=lib/stateful.sh
+. "$SCRIPT_DIR/lib/stateful.sh"
+OVERLAY="$(stateful_overlay "$K8S_DIR" "$ENV")"
+[ -f "$OVERLAY/kustomization.yaml" ] || die "missing $OVERLAY/kustomization.yaml"
+NAMESPACE="${NAMESPACE:-$(stateful_namespace "$OVERLAY")}"
 DB_SECRET="fmi-codes-db"
 REDIS_SECRET="fmi-codes-redis"
 POSTGRES_POD="postgres-0"
@@ -128,9 +130,8 @@ print(f"SCRAM-SHA-256${iterations}:{b64(salt)}${b64(stored_key)}:{b64(server_key
 
 rotate_postgres() {
   local role="$1" key="$2" next_key="$2-next" db_name new old super verifier
-  [ -f "$POSTGRES_VALUES" ] || die "missing $POSTGRES_VALUES"
-  db_name="$(grep -E '^[[:space:]]+database:' "$POSTGRES_VALUES" | head -1 | awk '{print $2}')"
-  [ -n "$db_name" ] || die "could not read auth.database from $POSTGRES_VALUES"
+  db_name="$(stateful_db_setting "$OVERLAY" APP_DB_NAME)"
+  [ -n "$db_name" ] || die "could not read APP_DB_NAME from $OVERLAY/postgres.env"
   kubectl -n "$NAMESPACE" get secret "$DB_SECRET" >/dev/null 2>&1 || die "secret $DB_SECRET not found."
   kubectl -n "$NAMESPACE" wait --for=condition=Ready "pod/$POSTGRES_POD" --timeout=60s >/dev/null \
     || die "$POSTGRES_POD is not Ready; fix Postgres before rotating."
@@ -180,14 +181,15 @@ redis_cli() {
 }
 
 rotate_redis() {
-  local new old replicas pods pod roles masters master_pod sentinel_master ready n
-  [ -f "$REDIS_VALUES" ] || die "missing $REDIS_VALUES"
+  local new old replicas master_set pods pod roles masters master_pod sentinel_master ready n
   kubectl -n "$NAMESPACE" get secret "$REDIS_SECRET" >/dev/null 2>&1 || die "secret $REDIS_SECRET not found."
   kubectl -n "$NAMESPACE" get statefulset "$REDIS_STS" >/dev/null 2>&1 || die "statefulset $REDIS_STS not found."
-  # From the values file, not the live StatefulSet: a re-run after dying mid-way
+  # From the manifests, not the live StatefulSet: a re-run after dying mid-way
   # would otherwise read the 0 replicas this function scales down to.
-  replicas="$(awk '/^replica:/{r=1} r && /replicaCount:/{print $2; exit}' "$REDIS_VALUES")"
-  [ -n "$replicas" ] || die "could not read replica.replicaCount from $REDIS_VALUES"
+  replicas="$(stateful_redis_replicas "$K8S_DIR")"
+  [ -n "$replicas" ] || die "could not read redis-node's replicas from $K8S_DIR/stateful/base/redis.yaml"
+  master_set="$(stateful_master_set "$K8S_DIR")"
+  [ -n "$master_set" ] || die "could not read MASTER_SET from $K8S_DIR/stateful/base/redis-lib.sh"
   old="$(secret_get "$REDIS_SECRET" redis-password)"
   new="$(gen_password)"
 
@@ -245,7 +247,7 @@ rotate_redis() {
   for pod in $pods; do
     ready=false
     for _ in $(seq 1 30); do
-      sentinel_master="$(redis_cli "$pod" "$new" -p 26379 sentinel get-master-addr-by-name mymaster 2>/dev/null | head -1 | tr -d '\r')"
+      sentinel_master="$(redis_cli "$pod" "$new" -p 26379 sentinel get-master-addr-by-name "$master_set" 2>/dev/null | head -1 | tr -d '\r')"
       case "$sentinel_master" in "$master_pod".*) ready=true; break ;; esac
       sleep 2
     done
@@ -256,8 +258,8 @@ rotate_redis() {
 
 case "$TARGET" in
   db)
-    db_user="$(grep -E '^[[:space:]]+username:' "$POSTGRES_VALUES" 2>/dev/null | head -1 | awk '{print $2}')"
-    [ -n "$db_user" ] || die "could not read auth.username from $POSTGRES_VALUES"
+    db_user="$(stateful_db_setting "$OVERLAY" APP_DB_USER)"
+    [ -n "$db_user" ] || die "could not read APP_DB_USER from $OVERLAY/postgres.env"
     rotate_postgres "$db_user" password
     restart_backend ;;
   db-admin)

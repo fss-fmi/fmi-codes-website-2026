@@ -21,7 +21,7 @@ All-in-one bring-up of the whole stack on a Debian/Ubuntu Linux host, in order:
 
   1. install-tools.sh    CLIs (kubectl, helm, k9s, sops, age, flux)
   2. bootstrap-k3s.sh    k3s cluster + target namespace
-  3. deploy-stateful.sh  Postgres + Redis Sentinel (Helm)
+  3. deploy-stateful.sh  Postgres + Redis Sentinel
   4. deploy-app.sh       backend + frontend + app secret (SOPS)
   5. deploy-ingress.sh   ingress-nginx (+ prod's cloudflared; staging's tailnet Ingress)
   6. flux-bootstrap.sh   GitOps CD (only with --with-flux)
