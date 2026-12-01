@@ -19,4 +19,4 @@ images:
     newTag: 1796129759-5d659e1 # {"$imagepolicy": "flux-system:fmi-codes-backend-staging:tag"}
   - name: fssfmi/fmi-codes-frontend
     newName: fssfmi/fmi-codes-frontend
-    newTag: 1796126960-d1de4b6 # {"$imagepolicy": "flux-system:fmi-codes-frontend-staging:tag"}
+    newTag: 1796129759-5d659e1 # {"$imagepolicy": "flux-system:fmi-codes-frontend-staging:tag"}
