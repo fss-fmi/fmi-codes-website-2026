@@ -1,5 +1,4 @@
-# Flux's allow-egress NetworkPolicy only admits traffic from pods in flux-system, so only
-# notification-controller (and Flux's other controllers) can reach it.
+# Only pods in flux-system and Alertmanager can reach it (networkpolicy.yaml).
 apiVersion: v1
 kind: Service
 metadata:

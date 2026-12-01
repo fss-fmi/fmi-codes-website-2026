@@ -5,6 +5,7 @@ resources:
   - state.yaml
   - deployment.yaml
   - service.yaml
+  - networkpolicy.yaml
 # The script ships as a ConfigMap on a stock python image, so there is no image to build. Its
 # name carries a content hash, so a change to relay.py rolls the pod.
 configMapGenerator:

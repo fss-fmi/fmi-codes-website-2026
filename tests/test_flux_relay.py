@@ -991,3 +991,35 @@ def test_only_the_slack_and_relay_alerts_exist():
         "flux-relay",
         "flux-relay-staging",
     }
+
+
+RELAY_DIR = ROOT / "infra" / "k8s" / "base" / "flux-relay"
+
+
+def test_network_policy_admits_only_flux_system_and_alertmanager_on_the_relay_port():
+    policy = (RELAY_DIR / "networkpolicy.yaml").read_text(encoding="utf-8")
+    deployment = (RELAY_DIR / "deployment.yaml").read_text(encoding="utf-8")
+    port = re.search(r"^ +containerPort: (\d+)$", deployment, re.M).group(1)
+    assert "kind: NetworkPolicy\n" in policy
+    assert "  namespace: flux-system\n" in policy
+    assert policy.split("\nspec:\n", 1)[1] == (
+        "  podSelector:\n"
+        "    matchLabels:\n"
+        "      app: flux-relay\n"
+        "  policyTypes:\n"
+        "    - Ingress\n"
+        "  ingress:\n"
+        "    - from:\n"
+        "        - podSelector: {}\n"
+        "        - namespaceSelector:\n"
+        "            matchLabels:\n"
+        "              kubernetes.io/metadata.name: monitoring\n"
+        "          podSelector:\n"
+        "            matchLabels:\n"
+        "              app.kubernetes.io/name: alertmanager\n"
+        "      ports:\n"
+        "        - protocol: TCP\n"
+        f"          port: {port}\n"
+    )
+    kustomization = (RELAY_DIR / "kustomization.yaml").read_text(encoding="utf-8")
+    assert "\n  - networkpolicy.yaml\n" in kustomization
