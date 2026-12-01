@@ -62,6 +62,9 @@ K8S_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 INGRESS_OVERLAY="$K8S_DIR/overlays/$ENV/ingress"
 TUNNEL_SECRET_ENC="${TUNNEL_SECRET_ENC:-$K8S_DIR/secrets/cloudflared-tunnel.enc.yaml}"
 TUNNEL_SECRET_NAME="cloudflared-tunnel"
+# CloudflareTunnelDown fires only where this ConfigMap exists: kube-state-metrics doesn't read
+# Secrets (ADR-021), so it can't see the tunnel's.
+TUNNEL_MARKER_NAME="cloudflared-serving"
 # Every cluster holding the tunnel's credentials becomes a connector of the one prod tunnel, and
 # Cloudflare splits visitors between them, so serving it is a deliberate opt-in.
 SERVE_PROD_TUNNEL="${SERVE_PROD_TUNNEL:-false}"
@@ -69,6 +72,18 @@ SERVE_PROD_TUNNEL="${SERVE_PROD_TUNNEL:-false}"
 log() { printf '\n\033[1;32m==> %s\033[0m\n' "$1"; }
 warn() { printf '\033[1;33mWarning: %s\033[0m\n' "$1" >&2; }
 die() { echo "Error: $1" >&2; exit 1; }
+
+mark_tunnel_served() {
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: $TUNNEL_MARKER_NAME
+  namespace: $NAMESPACE
+data:
+  serves: $HOST
+EOF
+}
 
 case "$SERVE_PROD_TUNNEL" in
   true|false) : ;;
@@ -127,6 +142,7 @@ else
     [ "$secret_ns" = "$NAMESPACE" ] \
       || die "$TUNNEL_SECRET_ENC targets namespace '$secret_ns', expected '$NAMESPACE'."
     sops --decrypt "$TUNNEL_SECRET_ENC" | kubectl apply -f -
+    mark_tunnel_served
   fi
 
   log "Applying the security-headers ConfigMap, the Ingress and cloudflared"
@@ -149,11 +165,18 @@ else
     die "could not check whether this cluster holds the tunnel's Secret ($NAMESPACE/$TUNNEL_SECRET_NAME)."
   elif [ -n "$held" ]; then
     TUNNEL_SERVED=true
+    mark_tunnel_served
     warn "SERVE_PROD_TUNNEL is not true, but this cluster already holds the tunnel's credentials
   from an earlier run, so it still serves $HOST. If another cluster serves prod, stop this one:
   docs/runbook/cloudflare.md 'Move prod to another cluster', step 1."
+  elif ! marked="$(kubectl -n "$NAMESPACE" get configmap "$TUNNEL_MARKER_NAME" --ignore-not-found -o name)"; then
+    die "could not check whether this cluster is marked as serving the tunnel ($NAMESPACE/$TUNNEL_MARKER_NAME)."
   else
     TUNNEL_SERVED=false
+    [ -z "$marked" ] || warn "This cluster is marked as serving $HOST ($NAMESPACE/$TUNNEL_MARKER_NAME) but lost
+  the tunnel's Secret, so cloudflared can't start and CloudflareTunnelDown pages. If it should serve
+  prod, re-run with SERVE_PROD_TUNNEL=true. If another cluster serves it, finish
+  docs/runbook/cloudflare.md 'Move prod to another cluster', step 1."
     log "Not serving the Cloudflare Tunnel (SERVE_PROD_TUNNEL is not true)"
     echo "cloudflared stays waiting for its credentials, so $HOST never reaches this cluster."
   fi

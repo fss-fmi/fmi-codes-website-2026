@@ -18,11 +18,14 @@ it holds a connection to Cloudflare. Set it only on the one cluster that runs pr
 ([Move prod to another cluster](#move-prod-to-another-cluster)). Without it, Flux still runs
 `cloudflared`, but its pods wait for the missing Secret, `fmicodes.com` never reaches that
 cluster, and the script prints how to reach prod there with a port-forward.
-`CloudflareTunnelDown` fires only where the Secret exists, so such a cluster doesn't report the
+With the Secret the script also applies the `cloudflared-serving` ConfigMap, the marker
+`CloudflareTunnelDown` fires on (kube-state-metrics doesn't read Secrets,
+[ADR-021](../adr/021-monitoring-reads-no-secrets.md)), so a cluster without it doesn't report the
 real site down; the stock warnings for the waiting pods (`KubePodNotReady`,
 `KubeDeploymentReplicasMismatch`, `KubeDeploymentRolloutStuck`) still post, titled `prod`, and
 repeat every 12 hours while that prod runs. A cluster that already holds
-the Secret from an earlier run keeps serving, and the script warns. The tunnel itself, its DNS
+the Secret from an earlier run keeps serving, gets the marker and the script warns. One with
+the marker but no Secret pages, and the script warns that it lost the Secret. The tunnel itself, its DNS
 record and the Cloudflare settings are made once ([Set up the tunnel](#set-up-the-tunnel)).
 
 Cloudflare terminates TLS and sends http to https at its edge, so the Ingress has no TLS block
@@ -148,20 +151,22 @@ splits visitors between them: two prods with two databases. That is why only a r
 `SERVE_PROD_TUNNEL=true` applies the credentials. Moving prod (to the event server, say) means
 stopping the old tunnel first:
 
-1. **On the old cluster**, delete the tunnel's Secret and pods. Flux doesn't manage the Secret, so
-   it stays gone, and the new pods wait for it and never connect. Without the Secret
-   `CloudflareTunnelDown` stays quiet there; the stock warnings for the waiting pods
-   (`KubePodNotReady`, `KubeDeploymentReplicasMismatch`) post until its prod is torn down.
-   Never run `deploy-ingress.sh` with `SERVE_PROD_TUNNEL=true` there again: it applies the
-   Secret again.
+1. **On the old cluster**, delete the marker first, then the tunnel's Secret and pods. Flux
+   manages neither, so they stay gone, and the new pods wait for the Secret and never connect.
+   Without the marker `CloudflareTunnelDown` stays quiet there (left in place, it pages critical
+   once the pods have waited 3 minutes); the stock warnings for the waiting pods (`KubePodNotReady`,
+   `KubeDeploymentReplicasMismatch`) post until its prod is torn down. Never run
+   `deploy-ingress.sh` with `SERVE_PROD_TUNNEL=true` there again: it applies the Secret again.
 
    ```bash
+   kubectl -n fmi-codes delete configmap cloudflared-serving
    kubectl -n fmi-codes delete secret cloudflared-tunnel
    kubectl -n fmi-codes delete pod -l app.kubernetes.io/name=cloudflared
    ```
 
 2. **On the new cluster**, run `SERVE_PROD_TUNNEL=true ./bootstrap.sh --env prod --with-flux`.
-   `deploy-ingress.sh` applies the Secret and waits for the tunnel. DNS doesn't change.
+   `deploy-ingress.sh` applies the Secret and the marker and waits for the tunnel. DNS doesn't
+   change.
 3. **Tear down the old cluster's prod** ([Tear down](index.md#tear-down)). The database doesn't move with
    the tunnel: there are no off-site backups, so move it with a `pg_dump` first if it holds data.
 
@@ -203,8 +208,10 @@ step 1's `cert.pem`:
 
 4. **Apply the new credentials under the real name, then merge the PR.** Until the merge, the
    running pods keep the old credentials they started with, and one that restarts reads the new
-   ones with the old tunnel ID and stays unready, which no longer matters: the bridge serves.
-   After the merge the config's generated name changes, so Flux rolls `cloudflared` onto the new
+   ones with the old tunnel ID and stays unready. The bridge serves, so visitors don't notice,
+   but `CloudflareTunnelDown` reads only `cloudflared`: if every old pod restarts in this window
+   it pages critical after 3 minutes while the site is up, and resolves once the merged rollout
+   is ready. After the merge the config's generated name changes, so Flux rolls `cloudflared` onto the new
    tunnel next to the bridge:
 
    ```bash

@@ -137,6 +137,16 @@ jobs:
       - name: promtool test rules
         run: bash infra/k8s/scripts/test-prometheus-rules.sh
 
+  monitoring-rbac:
+    name: Monitoring RBAC
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Render kube-prometheus-stack and check its Secret access
+        run: bash infra/k8s/scripts/test-monitoring-rbac.sh
+
   flux-validate:
     name: Flux kustomize build
     runs-on: ubuntu-latest

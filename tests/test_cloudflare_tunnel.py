@@ -182,6 +182,11 @@ case " $* " in
       present) echo secret/cloudflared-tunnel ;;
       error) echo 'Unable to connect to the server: i/o timeout' >&2; exit 1 ;;
     esac ;;
+  *" get configmap cloudflared-serving "*)
+    case "$FAKE_MARKER" in
+      present) echo configmap/cloudflared-serving ;;
+      error) echo 'Unable to connect to the server: i/o timeout' >&2; exit 1 ;;
+    esac ;;
 esac
 """
 
@@ -210,7 +215,7 @@ def deploy(tmp_path):
     log = tmp_path / "calls.log"
     stdin_log = Path(f"{log}.stdin")
 
-    def _run(secret="absent", **env):
+    def _run(secret="absent", marker="absent", **env):
         log.write_text("")
         stdin_log.write_text("")
         base_env = {k: v for k, v in os.environ.items() if k not in DEPLOY_ENV}
@@ -223,6 +228,7 @@ def deploy(tmp_path):
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                 "FAKE_LOG": str(log),
                 "FAKE_SECRET": secret,
+                "FAKE_MARKER": marker,
                 "ENV": "prod",
                 **env,
             },
@@ -246,6 +252,10 @@ def test_prod_without_the_opt_in_never_applies_the_tunnel_credentials(deploy):
         for c in result.calls
     )
     assert not [c for c in result.calls if "deployment/cloudflared" in c]
+    assert "kubectl -n fmi-codes get configmap cloudflared-serving --ignore-not-found -o name" in (
+        result.calls
+    )
+    assert "lost" not in result.stderr
     assert "not on the internet" in result.stdout
 
 
@@ -262,6 +272,21 @@ def test_prod_with_the_opt_in_applies_the_credentials_and_waits(deploy):
 
 
 @needs_bash
+def test_the_opt_in_marks_the_cluster_only_after_the_secret_is_applied(deploy):
+    """A failed decrypt must never leave a marker without its Secret: the alert would page."""
+    result = deploy(SERVE_PROD_TUNNEL="true")
+    assert result.returncode == 0, result.stderr
+    applies = [i for i, c in enumerate(result.calls) if c == "kubectl apply -f -"]
+    # The Secret's apply runs in a pipe with sops, so only the marker's order is fixed.
+    last_sops = max(i for i, c in enumerate(result.calls) if c.startswith("sops --decrypt"))
+    assert len(applies) == 2 and last_sops < applies[1]
+    secret, marker = result.applied.split("kind: ConfigMap")
+    assert "name: cloudflared-tunnel" in secret
+    assert "name: cloudflared-serving\n  namespace: fmi-codes\n" in marker
+    assert applies[1] < min(i for i, c in enumerate(result.calls) if " apply -k " in c)
+
+
+@needs_bash
 def test_a_failed_secret_check_is_not_taken_as_no_secret(deploy):
     result = deploy(secret="error")
     assert result.returncode != 0
@@ -273,9 +298,45 @@ def test_a_failed_secret_check_is_not_taken_as_no_secret(deploy):
 def test_a_cluster_still_holding_the_credentials_is_warned_it_serves(deploy):
     result = deploy(secret="present")
     assert result.returncode == 0, result.stderr
-    assert "kubectl apply -f -" not in result.calls
+    assert not [c for c in result.calls if c.startswith("sops ")]
+    assert "name: cloudflared-tunnel" not in result.applied
+    # It serves, so it gets the marker, also when an earlier run predates it.
+    assert "kind: ConfigMap\nmetadata:\n  name: cloudflared-serving\n" in result.applied
     assert "still serves fmicodes.com" in result.stderr
     assert "not on the internet" not in result.stdout
+
+
+@needs_bash
+def test_a_marked_cluster_that_lost_the_secret_is_warned_the_alert_pages(deploy):
+    result = deploy(marker="present")
+    assert result.returncode == 0, result.stderr
+    assert result.applied == ""
+    assert "marked as serving fmicodes.com" in result.stderr
+    assert "CloudflareTunnelDown pages" in result.stderr
+    assert "not on the internet" in result.stdout
+
+
+@needs_bash
+def test_a_failed_marker_check_is_not_taken_as_no_marker(deploy):
+    result = deploy(marker="error")
+    assert result.returncode != 0
+    assert "could not check whether this cluster is marked as serving the tunnel" in result.stderr
+    assert "not on the internet" not in result.stdout
+
+
+def test_the_tunnel_alert_guards_on_the_marker_deploy_ingress_applies():
+    marker = re.search(r'^TUNNEL_MARKER_NAME="(\S+)"$', _read(DEPLOY_INGRESS), re.M)
+    assert marker
+    rule = re.search(
+        r"- alert: CloudflareTunnelDown\n +expr: \|-\n((?: {18}.*\n)+)",
+        _read(K8S / "base" / "observability" / "helmrelease.yaml"),
+    )
+    assert rule
+    assert (
+        'kube_configmap_info{job="kube-state-metrics", namespace="fmi-codes", '
+        f'configmap="{marker[1]}"}}' in rule[1]
+    )
+    assert _prod_default("NAMESPACE") == "fmi-codes"
 
 
 @needs_bash

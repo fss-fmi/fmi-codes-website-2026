@@ -52,7 +52,7 @@ The alerts most likely to matter:
 | `BackendHighErrorRate`                                                                            | over 5% of backend requests in a namespace return a 5xx (health probes not counted)                                                  | 10m     |
 | `BackendHighThrottleRate`                                                                         | over 10% of backend requests in a namespace get a 429 (a rate limit or a shed password hash), at least 0.2 a second                  | 10m     |
 | `MailSendFailing`                                                                                 | 3 or more emails failed to send in a namespace within 15 minutes; skipped sends (no `MAIL_PASSWORD`) don't count                     | at once |
-| `CloudflareTunnelDown` (critical)                                                                 | prod's `cloudflared` has no ready pod on the cluster that holds the tunnel's Secret, so `fmicodes.com` shows Cloudflare's error page | 3m      |
+| `CloudflareTunnelDown` (critical)                                                                 | prod's `cloudflared` has no ready pod on the cluster that holds the tunnel's marker, so `fmicodes.com` shows Cloudflare's error page | 3m      |
 
 The custom rules (`additionalPrometheusRulesMap` in `base/observability/helmrelease.yaml`) have
 promtool unit tests in `base/observability/tests/`. CI runs them; locally, with Docker running:
@@ -94,12 +94,16 @@ Not covered:
   man's switch. `CloudflareTunnelDown` runs in the same cluster, so a dead server posts it
   neither; visitors get Cloudflare's tunnel error page. An outside check is
   [#282](https://github.com/fss-fmi/fmi-codes-website-2026/issues/282).
-- **The tunnel's Secret lost on the live cluster.** `CloudflareTunnelDown` fires only where the
-  `cloudflared-tunnel` Secret exists, so it reads a Secret deleted by mistake (the
-  [Move prod](cloudflare.md#move-prod-to-another-cluster) or teardown commands run on the wrong cluster) as
-  "not serving". The site goes down at the next `cloudflared` restart and only the stock
-  `KubePodNotReady` warning posts, after 10 minutes. Inside the cluster this can't be told
-  apart from a deliberate stop ([#282](https://github.com/fss-fmi/fmi-codes-website-2026/issues/282)).
+- **The tunnel's marker lost on the live cluster.** `CloudflareTunnelDown` fires only where the
+  `cloudflared-serving` ConfigMap exists in `fmi-codes` (kube-state-metrics doesn't read Secrets,
+  [ADR-021](../adr/021-monitoring-reads-no-secrets.md)). `deploy-ingress.sh` applies it with the
+  tunnel's Secret, and [Move prod](cloudflare.md#move-prod-to-another-cluster) and teardown delete
+  it first, so a missing marker reads as "not serving". Those commands run on the wrong cluster
+  take the site down and post only the stock `KubePodNotReady` warning, after 10 minutes; the
+  marker deleted alone leaves the site up but silences the alert for a later outage. Inside the
+  cluster this can't be told apart from a deliberate stop
+  ([#282](https://github.com/fss-fmi/fmi-codes-website-2026/issues/282)). The Secret lost on its
+  own, with the marker still there, does fire it, and the next `deploy-ingress.sh` run warns.
 - **5xx answers Flask never produced.** `BackendHighErrorRate` counts only responses the
   backend finished. A 502 or 504 from ingress-nginx (a worker stuck until Gunicorn's 120s
   timeout) or a 503 with no ready pod is not in it. Partly covered elsewhere: when every

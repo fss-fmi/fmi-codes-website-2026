@@ -15,13 +15,15 @@ infra/k8s/
   scripts/       init-linux, init-windows, install-tools, bootstrap-k3s,
                  deploy-stateful, deploy-app, deploy-ingress, deploy-observability,
                  flux-bootstrap, tailscale-oauth, apply-config, rotate-secret,
-                 rotate-datastore-password, render-migrate-job, test-prometheus-rules
+                 rotate-datastore-password, render-migrate-job, test-prometheus-rules,
+                 test-monitoring-rbac
                  scripts/lib/ shared helpers the scripts source (slack-webhooks, flux-relay,
                  tailscale-client, sops-keys, rollout)
   base/          environment-agnostic manifests
                    base/app/     namespace, backend, frontend
                    base/ingress/ security-headers, ingress
-                   base/observability/ kube-prometheus-stack, Grafana tailnet Ingress, ServiceMonitor (shared)
+                   base/observability/ kube-prometheus-stack, its Grafana and operator Roles (rbac.yaml),
+                                       Grafana tailnet Ingress, ServiceMonitor (shared)
                    base/tailscale/     Tailscale operator (shared)
                    base/flux-relay/    replies "recovered" under Flux's Slack errors (shared, in flux-system)
   overlays/      per-env overlays layered on base
@@ -623,7 +625,8 @@ Alertmanager posts cluster failures to Slack
 [Tailscale](https://tailscale.com), which is how people reach Grafana and staging (see
 [Access Grafana and staging](tailscale.md#access-grafana-and-staging)).
 The reasoning is in [ADR-008](../adr/008-grafana-over-tailscale.md),
-[ADR-009](../adr/009-staging-over-tailscale.md) and [ADR-010](../adr/010-cluster-alerts-to-slack.md).
+[ADR-009](../adr/009-staging-over-tailscale.md), [ADR-010](../adr/010-cluster-alerts-to-slack.md)
+and, for what the stack may read, [ADR-021](../adr/021-monitoring-reads-no-secrets.md).
 
 **GitOps-managed by Flux, independent of the app envs.** Three Kustomizations in
 `flux/source.yaml`, none of which depends on an app env, so a cluster with only staging
@@ -631,7 +634,7 @@ bootstrapped gets the whole stack:
 
 | Kustomization             | Path                          | What it installs                                           |
 | ------------------------- | ----------------------------- | ---------------------------------------------------------- |
-| `fmi-codes-observability` | `base/observability`          | the `kps` HelmRelease and Grafana's tailnet Ingress        |
+| `fmi-codes-observability` | `base/observability`          | `kps` HelmRelease, its Roles and Grafana's tailnet Ingress |
 | `fmi-codes-monitors`      | `base/observability/monitors` | the backend ServiceMonitor (waits for the chart's CRDs)    |
 | `fmi-codes-tailscale`     | `base/tailscale`              | the Tailscale operator HelmRelease (namespace `tailscale`) |
 
@@ -757,7 +760,63 @@ subcharts' (`kps-grafana`, `kps-kube-state-metrics`). Without `releaseName`, Flu
 release `monitoring-kps` and Grafana would become `monitoring-kps-grafana`. If you change
 either, check `kubectl -n monitoring get deploy,svc`, then pass
 `RESTART_TARGET=deployment/<name>` to `rotate-secret.sh --grafana` and update the Service name in
-`base/observability/grafana-ingress.yaml`.
+`base/observability/grafana-ingress.yaml`. The Secret access below hangs on the same names: the
+postRenderer's target (ClusterRole `kps-operator`), the ServiceAccount the `kps-operator-secrets`
+RoleBinding names (`kps-operator`) and the Role Grafana binds (`rbac.useExistingRole:
+kps-grafana-sidecar`), all in `base/observability/rbac.yaml` or the HelmRelease.
+
+#### What monitoring may read
+
+Grafana, kube-state-metrics and the Prometheus operator read no Secret outside `monitoring`
+([ADR-021](../adr/021-monitoring-reads-no-secrets.md)). The chart's defaults let all three
+list Secrets in every namespace (kube-state-metrics only to export their names and labels):
+
+- **Grafana** binds `kps-grafana-sidecar` from `base/observability/rbac.yaml`, a Role in
+  `monitoring` that reads only ConfigMaps (`rbac.namespaced`, `rbac.useExistingRole`). Its
+  dashboard and datasource sidecars watch ConfigMaps only, and the dashboard one searches only
+  `monitoring` (`searchNamespace: monitoring`), so a dashboard or datasource ConfigMap in any
+  other namespace is not picked up. Turning on another sidecar (alerts, plugins, notifiers)
+  needs `resource: configmap` on it too.
+- **kube-state-metrics** runs with the chart's collector list minus `secrets`, so no
+  `kube_secret_*` series exist. `CloudflareTunnelDown` reads the `cloudflared-serving` marker
+  ConfigMap instead ([Cloudflare Tunnel](cloudflare.md#serving-the-tunnel)). The list replaces the
+  chart's, so CI fails a kps bump whose default collectors differ from it (below) until the list
+  equals the new defaults minus `secrets`: add the new ones, remove the dropped ones.
+- **The operator** watches only `monitoring` (`prometheusOperator.namespaces.releaseNamespace`,
+  so `--namespaces=monitoring`). The HelmRelease's `postRenderers` patch takes `secrets` out of
+  its ClusterRole, and the `kps-operator-secrets` Role grants them in `monitoring` only. A
+  ServiceMonitor, PodMonitor or PrometheusRule outside `monitoring` is ignored without an
+  error, so keep them all in `base/observability` (`serviceMonitorNamespaceSelector: {}` means
+  every namespace the operator watches, which is just `monitoring`).
+
+CI's **Monitoring RBAC** job (`bash infra/k8s/scripts/test-monitoring-rbac.sh`, which also runs
+locally with Docker) renders the chart with the HelmRelease's values, applies the postRenderer
+patch the way Flux does and fails if any ClusterRole still grants `secrets`, any Role or
+RoleBinding lands outside `monitoring`, Grafana binds any Role but `kps-grafana-sidecar` or a
+sidecar watches Secrets or another namespace. It renders the
+chart a second time without the collector list and the patch, and fails unless that render's
+Secret readers include `kps-operator` and `kps-kube-state-metrics` (so the check can fail) and
+its default collectors minus `secrets` equal the HelmRelease's list. The patch first
+tests that rule 2 of the ClusterRole is `[configmaps, secrets]`, so a chart that moves it fails
+the upgrade, which Flux posts to Slack. A chart that renames the ClusterRole makes the patch
+match nothing, silently: the CI job and the check below catch that.
+
+**After every kps chart bump**, once the HelmRelease is Ready, check what each ServiceAccount
+in `monitoring` may do with Secrets. Every line must be `no`, except `kps-operator` in
+`monitoring`:
+
+```bash
+for sa in $(kubectl -n monitoring get serviceaccounts -o name | cut -d/ -f2); do
+  for verb in get list watch; do
+    for ns in monitoring flux-system fmi-codes fmi-codes-staging tailscale kube-system; do
+      echo "$sa $verb $ns: $(kubectl auth can-i "$verb" secrets -n "$ns" --as="system:serviceaccount:monitoring:$sa")"
+    done
+    echo "$sa $verb all namespaces: $(kubectl auth can-i "$verb" secrets -A --as="system:serviceaccount:monitoring:$sa")"
+  done
+done
+```
+
+`can-i` exits non-zero on `no`, so don't run it under `set -e`.
 
 `install.remediation.retries: -1` keeps Flux retrying a failed first install. On a fresh cluster
 Flux usually installs the chart before `deploy-observability.sh` has applied `grafana-admin`, so
@@ -953,8 +1012,9 @@ helm -n monitoring uninstall kps
 helm -n tailscale uninstall tailscale-operator
 kubectl delete namespace monitoring tailscale
 
-# Phase 4 — networking (prod's overlay includes cloudflared; its Secret goes with it, so this
-# cluster stops serving the tunnel):
+# Phase 4 — networking (prod's overlay includes cloudflared; its marker and Secret go with it,
+# so this cluster stops serving the tunnel):
+kubectl -n fmi-codes delete configmap cloudflared-serving --ignore-not-found
 kubectl delete -k overlays/prod/ingress; kubectl delete -k overlays/staging/ingress
 kubectl -n fmi-codes delete secret cloudflared-tunnel --ignore-not-found
 helm -n ingress-nginx uninstall ingress-nginx
