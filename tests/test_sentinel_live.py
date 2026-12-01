@@ -5,8 +5,9 @@ The live tests run only in CI's Redis Sentinel job (tests/sentinel/compose.yaml)
 anywhere else. The shape guard at the end runs in the unit suite too and keeps that stack in
 step with the cluster's Helm values.
 
-Sentinel commands are sent raw: redis-py's helpers for them have changed their return types
-between releases, and CI installs the latest redis-py.
+Sentinel commands are read raw, over RESP2 with no response callbacks: CI installs the latest
+redis-py, whose defaults (RESP3 in 8.2, callbacks keyed on "SENTINEL <subcommand>" that turn
+CKQUORUM's text into a bare True) change what a reply looks like.
 """
 
 import os
@@ -52,7 +53,7 @@ BACKEND_CONFIG = ROOT / "infra" / "k8s" / "base" / "app" / "backend.yaml"
 _DEFAULT = object()
 
 
-def _connect(host, port=REDIS_PORT, password=_DEFAULT, timeout=5.0):
+def _connect(host, port=REDIS_PORT, password=_DEFAULT, timeout=5.0, **kwargs):
     """A plain connection to one node or sentinel, outside the app's config and breaker."""
     return redis.Redis(
         host,
@@ -62,15 +63,21 @@ def _connect(host, port=REDIS_PORT, password=_DEFAULT, timeout=5.0):
         socket_connect_timeout=timeout,
         retry=Retry(NoBackoff(), 0),
         decode_responses=True,
+        **kwargs,
     )
 
 
 def _sentinel(host):
-    return _connect(host, SENTINEL_PORT)
+    client = _connect(host, SENTINEL_PORT, protocol=2)
+    client.response_callbacks.clear()
+    return client
 
 
-def _pairs(flat):
-    return dict(zip(flat[::2], flat[1::2], strict=True))
+def _pairs(reply):
+    """A sentinel's field/value reply as a dict of strings."""
+    if isinstance(reply, dict):
+        return {str(key): str(value) for key, value in reply.items()}
+    return dict(zip(reply[::2], reply[1::2], strict=True))
 
 
 def _role(host):
