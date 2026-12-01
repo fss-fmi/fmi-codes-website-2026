@@ -46,6 +46,7 @@ instance/
 htmlcov/
 nosetests.xml
 coverage.xml
+tests/sentinel/results/
 
 # IDEs
 .vscode/*

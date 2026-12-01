@@ -1,0 +1,153 @@
+# CI's Redis Sentinel job (tests/test_sentinel_live.py). The shape of the cluster's Bitnami
+# chart: 1 master, 2 replicas, 3 sentinels behind one host name, a password on all of them.
+# The password is a fixed test value with URI-reserved characters on purpose: the limiter once
+# percent-encoded it into a URI that `limits` never decodes.
+# Run: docker compose -f tests/sentinel/compose.yaml run --rm tests
+name: fmi-codes-sentinel-ci
+
+x-password: &password 'ci-sentinel@24/a:b%c+d'
+
+x-redis: &redis
+  image: redis:7.4.3-alpine
+  environment:
+    REDISCLI_AUTH: *password
+
+x-replica-health: &replica-health
+  test:
+    - CMD-SHELL
+    - redis-cli ping | grep -q PONG && redis-cli info replication | grep -q master_link_status:up
+  interval: 2s
+  timeout: 3s
+  retries: 30
+
+x-sentinel: &sentinel
+  <<: *redis
+  # Sentinel rewrites its config by rename, so it runs from a writable copy.
+  command:
+    - sh
+    - -c
+    - >-
+      cp /etc/redis/sentinel.conf.tpl /data/sentinel.conf &&
+      echo "requirepass $$REDISCLI_AUTH" >> /data/sentinel.conf &&
+      echo "sentinel auth-pass mymaster $$REDISCLI_AUTH" >> /data/sentinel.conf &&
+      exec redis-sentinel /data/sentinel.conf
+  volumes:
+    - ../../redis/sentinel.conf:/etc/redis/sentinel.conf.tpl:ro
+  networks:
+    default:
+      aliases:
+        - sentinel
+  depends_on:
+    redis-master:
+      condition: service_healthy
+  healthcheck:
+    test:
+      - CMD-SHELL
+      - >-
+        redis-cli -p 26379 sentinel ckquorum mymaster | grep -q '^OK 3' &&
+        redis-cli -p 26379 --csv sentinel master mymaster | grep -q '"num-slaves","2"'
+    interval: 2s
+    timeout: 3s
+    retries: 30
+    # Sentinel finds replicas through the master's INFO, every 10 s.
+    start_period: 30s
+
+services:
+  # No restart policy: after the live tests SHUTDOWN the master it must stay down, since a
+  # restart would bring it back as an empty master.
+  redis-master:
+    <<: *redis
+    command:
+      - redis-server
+      - --requirepass
+      - *password
+      - --masterauth
+      - *password
+      - --replica-announce-ip
+      - redis-master
+    healthcheck:
+      test: ['CMD-SHELL', 'redis-cli ping | grep -q PONG']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis-replica-1:
+    <<: *redis
+    command:
+      - redis-server
+      - --requirepass
+      - *password
+      - --masterauth
+      - *password
+      - --replica-announce-ip
+      - redis-replica-1
+      - --replicaof
+      - redis-master
+      - '6379'
+    depends_on:
+      redis-master:
+        condition: service_healthy
+    healthcheck: *replica-health
+
+  redis-replica-2:
+    <<: *redis
+    command:
+      - redis-server
+      - --requirepass
+      - *password
+      - --masterauth
+      - *password
+      - --replica-announce-ip
+      - redis-replica-2
+      - --replicaof
+      - redis-master
+      - '6379'
+    depends_on:
+      redis-master:
+        condition: service_healthy
+    healthcheck: *replica-health
+
+  sentinel-1: *sentinel
+  sentinel-2: *sentinel
+  sentinel-3: *sentinel
+
+  tests:
+    image: python:3.12-slim
+    working_dir: /repo
+    volumes:
+      - ../..:/repo:ro
+      - pip-cache:/root/.cache/pip
+      - ./results:/results
+    environment:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      PIP_ROOT_USER_ACTION: ignore
+      LIVE_SENTINEL_TESTS: '1'
+      REDIS_SENTINELS: sentinel:26379
+      REDIS_MASTER_NAME: mymaster
+      REDIS_PASSWORD: *password
+    # Extra pytest options come in through PYTEST_ADDOPTS: arguments after `run` would
+    # replace this command.
+    command:
+      - sh
+      - -c
+      - >-
+        pip install -q -r backend/requirements.txt &&
+        exec pytest -p no:cacheprovider -v --junitxml=/results/junit.xml
+        tests/test_sentinel_live.py
+    depends_on:
+      redis-master:
+        condition: service_healthy
+      redis-replica-1:
+        condition: service_healthy
+      redis-replica-2:
+        condition: service_healthy
+      sentinel-1:
+        condition: service_healthy
+      sentinel-2:
+        condition: service_healthy
+      sentinel-3:
+        condition: service_healthy
+
+volumes:
+  pip-cache:

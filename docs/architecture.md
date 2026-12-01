@@ -142,10 +142,11 @@ The algorithm core (`_run_algorithm`) is pure and has no Flask or DB dependencie
 
 ## Testing approach
 
-Two layers, both pytest, plus a few frontend tests and a load test:
+Three layers, all pytest, plus a few frontend tests and a load test:
 
 - **Unit** (`tests/*.py`): app created with `create_app("testing")` and the DB pool patched out; services tested with mocked DB helpers. The matching algorithm is tested directly through its pure core.
 - **API integration** (`tests/e2e/`): a real Flask app against a real PostgreSQL test database, driven through Flask's test client. Despite the folder name these are not browser tests.
+- **Live Sentinel** (`tests/test_sentinel_live.py`): the app's Redis client and the limiter against a passworded master, 2 replicas and 3 sentinels in Docker Compose, through a planned failover and a stopped master. Only CI's Redis Sentinel job runs them.
 - **Frontend** (`frontend/src/**/*.test.{ts,tsx}`): Vitest + Testing Library.
 - **Load** (`tests/load/`): the registration rush, 500 users registering and forming teams in the first minute, run by hand as a Job on staging. It fails with an exit code on the pass criteria, and SQL files check and clean the database after.
 
