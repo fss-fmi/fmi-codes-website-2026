@@ -132,8 +132,9 @@ pod_uids() {
     -o jsonpath='{range .items[*]}{.metadata.name}={.metadata.uid} {end}'
 }
 
+# As the superuser: pg_settings leaves out superuser-only rows such as config_file for fmi_app.
 setting() {
-  psql_at "$app_pw" "$DB_USER" "$DB" 127.0.0.1 "SELECT setting FROM pg_settings WHERE lower(name) = '$1'"
+  psql_at "$admin_pw" postgres postgres 127.0.0.1 "SELECT setting FROM pg_settings WHERE lower(name) = '$1'"
 }
 
 log "Deploying the $ENV stateful tier"
