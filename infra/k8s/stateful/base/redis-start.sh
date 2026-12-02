@@ -2,6 +2,8 @@
 set -eu
 . /scripts/lib.sh
 
+# Left by a preStop that ran when this container was last stopped.
+rm -f "$HANDOVER_STATE"
 master="$(current_master)"
 password="$(quoted "$REDISCLI_AUTH")"
 conf=/redis-conf/redis.conf

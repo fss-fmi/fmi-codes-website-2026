@@ -1,9 +1,19 @@
-# Sourced by redis-start.sh and sentinel-start.sh, which regenerate their config on every start.
+# Sourced by the start scripts, which regenerate their config on every start, and the preStop ones.
 MASTER_SET=mymaster
 SENTINEL_QUORUM=2
 SENTINEL_DOWN_AFTER_MS=5000
 SENTINEL_FAILOVER_TIMEOUT_MS=10000
 SENTINEL_PARALLEL_SYNCS=1
+# How long a stopping master waits for its handover, then how long its sentinel stays up so the
+# others hear of the switch (hello messages go out every 2 s) before the old master is gone. Calls
+# to this pod's own sentinel and Redis give up after LOCAL_TIMEOUT_S. redis.yaml's
+# terminationGracePeriodSeconds covers the waits, a last loop pass and Redis's own shutdown.
+HANDOVER_WAIT_S=20
+HELLO_WAIT_S=4
+LOCAL_TIMEOUT_S=2
+# What redis-prestop.sh is doing, for sentinel-prestop.sh (an emptyDir both containers mount;
+# redis-start.sh clears it): started, then handed-over or done.
+HANDOVER_STATE=/handover/state
 
 : "${POD_NAME:?}" "${POD_NAMESPACE:?}" "${REDISCLI_AUTH:?}"
 HEADLESS="redis-headless.$POD_NAMESPACE.svc.cluster.local"
@@ -22,6 +32,33 @@ current_master() {
   else
     printf '%s\n' "$FIRST"
   fi
+}
+
+# The master as this pod's own sentinel names it; empty when it doesn't answer.
+local_sentinel_master() {
+  timeout "$LOCAL_TIMEOUT_S" redis-cli -p 26379 sentinel get-master-addr-by-name "$MASTER_SET" \
+    2>/dev/null | head -n 1
+}
+
+# This pod's sentinel's flags for the master set; they hold failover_in_progress while one runs.
+# Empty when it doesn't answer.
+local_sentinel_flags() {
+  timeout "$LOCAL_TIMEOUT_S" redis-cli -p 26379 sentinel master "$MASTER_SET" 2>/dev/null \
+    | awk 'prev == "flags" { print; exit } { prev = $0 }'
+}
+
+# This pod's Redis role (master or slave); empty when it doesn't answer.
+local_role() {
+  timeout "$LOCAL_TIMEOUT_S" redis-cli role 2>/dev/null | head -n 1
+}
+
+# $1 is another node's name, as a sentinel gives it, so not this pod's and not an empty answer.
+is_other_node() {
+  case "$1" in
+    "$SELF") return 1 ;;
+    redis-node-[0-9]*."$HEADLESS") return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 # A config-file string: double quotes, with backslashes and quotes escaped.

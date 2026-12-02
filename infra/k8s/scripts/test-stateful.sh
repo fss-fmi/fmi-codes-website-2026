@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # CI's Stateful tier job: deploys the staging stateful tier with deploy-stateful.sh on a
 # throwaway k3d cluster and proves it works. Postgres: the app role owns everything and every
-# login needs the right password; Redis: one master that every sentinel names, a real failover,
-# a full stop and start; then rotate-datastore-password.sh db, db-admin and redis end to end.
+# login needs the right password; Redis: one master that every sentinel names, a hung master
+# failing over, a master's pod handing over before it stops, a full stop and start; then
+# rotate-datastore-password.sh db, db-admin and redis end to end.
 # Destructive (it stops Redis and changes passwords), so it refuses any context but k3d's.
 
 set -euo pipefail
@@ -92,26 +93,18 @@ cluster_settled() {
   done
 }
 
-# Sentinel learns a replica's priority from INFO, every 10 s: $1 is what every sentinel must
-# have seen for redis-node-1.
-priority_seen() {
-  local pod
-  for pod in "${NODES[@]}"; do
-    rcli "$pod" sentinel -p 26379 sentinel replicas "$MASTER_SET" \
-      | awk -v host="redis-node-1.$HEADLESS" -v want="$1" '
-          prev == "ip" { ip = $0 }
-          prev ~ /^(slave|replica)-priority$/ && ip == host { found = ($0 == want) }
-          { prev = $0 }
-          END { exit !found }' || return 1
+# $1 the old master; the sentinels in the other arguments all name one other node, which says
+# it is master.
+failed_over_from() {
+  local old="$1" pod named master=""
+  shift
+  for pod in "$@"; do
+    named="$(named_master "$pod")"
+    case "$named" in redis-node-[0-9]."$HEADLESS") ;; *) return 1 ;; esac
+    [ "$named" != "$old.$HEADLESS" ] || return 1
+    [ -z "$master" ] || [ "$named" = "$master" ] || return 1
+    master="$named"
   done
-}
-
-# Every remaining sentinel names the same master, other than redis-node-2, and it says so.
-failed_over() {
-  local master
-  master="$(named_master redis-node-0)"
-  case "$master" in redis-node-[01]."$HEADLESS") ;; *) return 1 ;; esac
-  [ "$(named_master redis-node-1)" = "$master" ] || return 1
   [ "$(role "${master%%.*}")" = "master" ]
 }
 
@@ -204,28 +197,45 @@ write_via_sentinel redis-node-1 stateful-ci:first 2 || die "a write through Sent
 for pod in "${NODES[@]}"; do has_key "$pod" stateful-ci:first || die "$pod lacks the write"; done
 ok "a write through Sentinel reached the master and both replicas"
 
-log "Redis: the master stops and stays down"
-# The StatefulSet recreates any other pod within seconds, before Sentinel's 5 s down-after, so
-# only the highest ordinal can stay down: move the master there first (redis-node-1 opts out).
-rcli redis-node-1 redis config set replica-priority 0 >/dev/null
-wait_for 60 "the sentinels never saw redis-node-1's priority 0" priority_seen 0
-rcli redis-node-0 sentinel -p 26379 sentinel failover "$MASTER_SET" >/dev/null
-wait_for 120 "the planned failover never settled on redis-node-2" cluster_settled redis-node-2
-rcli redis-node-1 redis config set replica-priority 100 >/dev/null
-write_via_sentinel redis-node-0 stateful-ci:second 2 || die "a write after the planned failover failed"
-kubectl -n "$NS" scale statefulset redis-node --replicas=2 >/dev/null
-kubectl -n "$NS" wait --for=delete pod/redis-node-2 --timeout=120s >/dev/null
-wait_for 90 "no failover after redis-node-2 stopped" failed_over
-new_master="$(named_master redis-node-0)"
+log "Redis: a hung master fails over"
+# The pod keeps running but answers no PING, so the sentinels have to agree it is down and elect
+# a leader. Stopping the pod instead would hand over first (the next check).
+rcli redis-node-0 redis client pause 20000 all >/dev/null
+wait_for 60 "no failover while redis-node-0 hung" failed_over_from redis-node-0 "${NODES[@]}"
+new_master="$(named_master redis-node-1)"
 new_master="${new_master%%.*}"
-ok "with redis-node-2 gone the sentinels promoted $new_master"
-has_key "$new_master" stateful-ci:second || die "the promoted master lost the last write"
-write_via_sentinel redis-node-0 stateful-ci:third 1 || die "a write to the promoted master failed"
-kubectl -n "$NS" scale statefulset redis-node --replicas=3 >/dev/null
-kubectl -n "$NS" rollout status statefulset/redis-node --timeout="${READY_TIMEOUT}s" >/dev/null
-wait_for 120 "redis-node-2 never rejoined as a replica of $new_master" cluster_settled "$new_master"
-wait_for 30 "redis-node-2 never caught up" has_key redis-node-2 stateful-ci:third
-ok "redis-node-2 came back as a replica of $new_master and caught up"
+ok "the sentinels agreed redis-node-0 was down and promoted $new_master"
+has_key "$new_master" stateful-ci:first || die "the promoted master lost the first write"
+write_via_sentinel "$new_master" stateful-ci:second 1 || die "a write to the promoted master failed"
+wait_for 120 "redis-node-0 never rejoined as a replica of $new_master" cluster_settled "$new_master"
+wait_for 30 "redis-node-0 never caught up" has_key redis-node-0 stateful-ci:second
+ok "redis-node-0 came back as a replica of $new_master and caught up"
+
+log "Redis: a master's pod hands over before it stops"
+old_master="$new_master"
+others=()
+for pod in "${NODES[@]}"; do [ "$pod" = "$old_master" ] || others+=("$pod"); done
+since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+kubectl -n "$NS" delete pod "$old_master" --timeout=120s >/dev/null
+wait_for 30 "no node took over from $old_master" failed_over_from "$old_master" "${others[@]}"
+# Without the handover the others would mark the stopped master objectively down and elect a
+# leader to fail it over; with it they only take the new config from its sentinel.
+for pod in "${others[@]}"; do
+  sentinel_log="$(kubectl -n "$NS" logs "$pod" -c sentinel --since-time="$since")"
+  grep -q '+switch-master' <<< "$sentinel_log" || die "the sentinel in $pod never switched masters"
+  ! grep -q "+odown master $MASTER_SET" <<< "$sentinel_log" \
+    || die "the sentinel in $pod saw $old_master go down: it stopped without handing over"
+done
+new_master="$(named_master "${others[0]}")"
+new_master="${new_master%%.*}"
+ok "$old_master handed over to $new_master before it stopped; no sentinel saw it down"
+wait_for 120 "$old_master never rejoined as a replica of $new_master" cluster_settled "$new_master"
+write_via_sentinel "${others[0]}" stateful-ci:third 2 || die "a write after the handover failed"
+for pod in "${NODES[@]}"; do
+  has_key "$pod" stateful-ci:second || die "$pod lost a write in the handover"
+  has_key "$pod" stateful-ci:third || die "$pod lacks the write after the handover"
+done
+ok "$old_master came back as a replica of $new_master and no write was lost"
 
 log "Redis: a full stop and start"
 kubectl -n "$NS" scale statefulset redis-node --replicas=0 >/dev/null
@@ -240,8 +250,9 @@ ok "redis-node-0 came back as master with its data, replicas linked, sentinels a
 
 log "Password rotation, end to end"
 for target in db db-admin redis; do
+  started=$SECONDS
   ENV="$ENV" bash "$SCRIPT_DIR/rotate-datastore-password.sh" "$target"
-  ok "rotate-datastore-password.sh $target"
+  ok "rotate-datastore-password.sh $target ($((SECONDS - started)) s)"
 done
 new_app_pw="$(secret fmi-codes-db password)"
 [ "$new_app_pw" != "$app_pw" ] || die "the app password did not change"

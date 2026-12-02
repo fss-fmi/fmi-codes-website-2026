@@ -167,7 +167,7 @@ def _build_client(timeouts: tuple[float, float] | None = None):
 
         hosts, master_name = sentinel
         # The sentinel-query connections need their own timeouts and, when the deployment
-        # password-protects the sentinels (Bitnami does with auth.enabled=true), the password.
+        # password-protects the sentinels (the cluster's do, ADR-022), the password.
         client = Sentinel(hosts, sentinel_kwargs=dict(connection_kwargs)).master_for(
             master_name, decode_responses=True, **connection_kwargs
         )

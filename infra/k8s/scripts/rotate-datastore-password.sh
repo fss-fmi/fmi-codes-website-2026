@@ -30,7 +30,7 @@ The new password is generated here and never printed or passed as an
 argument. A db/db-admin run that dies halfway keeps the new password in the
 Secret as <key>-next; running the same command again finishes the rotation.
 
-Env overrides: ENV (prod|staging, default staging), NAMESPACE,
+Env overrides: ENV (prod|staging, default staging), NAMESPACE (must be ENV's),
 BACKEND (default deployment/backend), READY_TIMEOUT (seconds, default 300).
 EOF
 }
@@ -56,7 +56,13 @@ K8S_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 . "$SCRIPT_DIR/lib/stateful.sh"
 OVERLAY="$(stateful_overlay "$K8S_DIR" "$ENV")"
 [ -f "$OVERLAY/kustomization.yaml" ] || die "missing $OVERLAY/kustomization.yaml"
-NAMESPACE="${NAMESPACE:-$(stateful_namespace "$OVERLAY")}"
+OVERLAY_NAMESPACE="$(stateful_namespace "$OVERLAY")"
+[ -n "$OVERLAY_NAMESPACE" ] || die "could not read the namespace from $OVERLAY/kustomization.yaml"
+NAMESPACE="${NAMESPACE:-$OVERLAY_NAMESPACE}"
+# The database name and role come from ENV's overlay: another env's namespace would get its role
+# changed and then be checked against a database it doesn't have, leaving the Secret stale.
+[ "$NAMESPACE" = "$OVERLAY_NAMESPACE" ] \
+  || die "NAMESPACE is '$NAMESPACE', but the $ENV overlay applies to '$OVERLAY_NAMESPACE'."
 DB_SECRET="fmi-codes-db"
 REDIS_SECRET="fmi-codes-redis"
 POSTGRES_POD="postgres-0"

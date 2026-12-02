@@ -422,7 +422,8 @@ release of Postgres 16 and Redis 7.4 every month and before every event
    `stateful/base/redis.yaml` (both containers) and `tests/sentinel/compose.yaml`.
 4. Open a PR. The **Stateful tier** CI job runs the new images on k3d.
 5. After the merge, run this script with `ENV=staging`, check staging, then `ENV=prod` well
-   before registration opens: it restarts Postgres for a few seconds and Redis pod by pod.
+   before registration opens: it restarts Postgres for a few seconds and Redis pod by pod,
+   each master handing over to a replica before its pod stops.
 
 A new major version (Postgres 17, Redis 8) is not a patch: it needs a dump and restore like
 the move below, and its own decision.
@@ -432,7 +433,11 @@ the move below, and its own decision.
 A cluster bootstrapped before ADR-022 runs this tier from the Bitnami Helm releases `postgres`
 and `redis`, and this script refuses to touch it: applying over them would fail halfway on
 immutable fields. The move is a dump and restore. Postgres is down for a few minutes and Redis
-starts empty (the app keeps working without it, ADR-003). Run it on the cluster machine from
+starts empty (the app keeps working without it, ADR-003). Empty includes the logout blocklist:
+a token logged out before the move works again until it expires (`JWT_EXPIRY_DAYS`, 3 days by
+default), while a password change still ends older sessions, since that lives in Postgres. If
+a logged-out token must stay dead, rotate `JWT_SECRET_KEY` after the move, which logs everyone
+out ([Rotate a secret](secrets.md#rotate-a-secret)). Run it on the cluster machine from
 the repo root on an up-to-date `main`, staging first (prod was never bootstrapped on the
 charts):
 
@@ -1028,7 +1033,7 @@ The runner and the Job connect as `fmi_app`, which works because `fmi_app` owns 
 Confirm that on a live database with
 `{ kubectl -n $NS get secret fmi-codes-db -o jsonpath='{.data.password}' | base64 -d; echo; } | kubectl -n $NS exec -i postgres-0 -- sh -c 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -h 127.0.0.1 -U fmi_app -d <db> -c "\dt"'`
 (the Owner column). psql gets no password unless it is passed one (`fe_sendauth: no password supplied`),
-and the pod's `POSTGRES_PASSWORD` goes stale after `rotate-datastore-password.sh db`, so the current
+and the pod's `APP_DB_PASSWORD` goes stale after `rotate-datastore-password.sh db`, so the current
 one comes from the Secret as the first line of stdin.
 
 ## Verify a running deployment
@@ -1117,7 +1122,7 @@ kubectl -n fmi-codes delete deployment,service -l app.kubernetes.io/name=fmi-cod
 kubectl -n fmi-codes delete configmap fmi-codes-backend-config
 kubectl -n fmi-codes delete secret fmi-codes-app
 
-# Phase 2 — stateful (delete each Secret together with its PVC — matched pair). Everything
+# Phase 2: stateful (delete each Secret together with its PVC, a matched pair). Everything
 # deploy-stateful.sh applied carries its managed-by label; the PVCs go by instance:
 kubectl -n fmi-codes delete statefulset,service,poddisruptionbudget,networkpolicy,configmap \
   -l app.kubernetes.io/managed-by=deploy-stateful

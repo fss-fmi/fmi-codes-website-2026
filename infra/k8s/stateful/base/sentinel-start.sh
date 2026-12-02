@@ -2,11 +2,14 @@
 set -eu
 . /scripts/lib.sh
 
-master="$(current_master)"
 # Sentinel refuses a monitor line whose host doesn't resolve yet, which a pod just created
-# can hit before its address reaches DNS.
-for _ in $(seq 1 60); do
+# can hit before its address reaches DNS. The master is asked for again each time: one that is
+# gone for good never resolves, and the sentinels name its successor once they fail over.
+deadline=$(($(date +%s) + 60))
+while :; do
+  master="$(current_master)"
   getent hosts "$master" >/dev/null && break
+  [ "$(date +%s)" -lt "$deadline" ] || break
   sleep 1
 done
 password="$(quoted "$REDISCLI_AUTH")"
