@@ -813,6 +813,8 @@ PYTEST_XDIST_LOG = "\n".join(
         "2026-12-02T00:58:02.9Z [gw1] [ 50%] FAILED tests/e2e/test_auth_e2e.py::TestLogin::test_live ",
         "2026-12-02T00:58:03.0Z [gw2] [100%] PASSED tests/e2e/test_teams_e2e.py::TestTeams::test_last ",
         "2026-12-02T00:58:03.1Z =================================== FAILURES ===================================",
+        "2026-12-02T00:58:03.1Z _____________________________ TestLogin.test_live ______________________________",
+        "2026-12-02T00:58:03.1Z [gw1] linux -- Python 3.12.13 /opt/hostedtoolcache/Python/3.12.13/x64/bin/python",
         "2026-12-02T00:58:03.2Z E       AssertionError: deliberate failure",
         "2026-12-02T00:58:03.3Z FAILED tests/e2e/test_auth_e2e.py::TestLogin::test_live - AssertionError",
         "2026-12-02T00:58:03.4Z ======================== 1 failed, 387 passed in 41.20s ========================",
@@ -826,6 +828,7 @@ class TestPytestProgress:
         assert ci_alerts.log_tail(PYTEST_XDIST_LOG).splitlines() == [
             "[gw1] [ 50%] FAILED tests/e2e/test_auth_e2e.py::TestLogin::test_live ",
             "=================================== FAILURES ===================================",
+            "_____________________________ TestLogin.test_live ______________________________",
             "E       AssertionError: deliberate failure",
             "FAILED tests/e2e/test_auth_e2e.py::TestLogin::test_live - AssertionError",
             "======================== 1 failed, 387 passed in 41.20s ========================",

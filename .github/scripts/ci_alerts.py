@@ -40,8 +40,8 @@ CARETS_RE = re.compile(r"^\s*[\^~]+\s*$")
 # pytest -v prints one line per passing test; CI runs it that way, so without this
 # the last lines before the failure summary are all "... PASSED [ 97%]". Parametrised
 # ids can contain spaces. The session header says nothing about the failure either.
-# Under pytest-xdist (-n) a line is "[gw2] [ 97%] PASSED tests/x.py::test_y " instead, and
-# the header adds the worker status lines.
+# Under pytest-xdist (-n) a line is "[gw2] [ 97%] PASSED tests/x.py::test_y " instead, the
+# header adds the worker status lines and each failure opens with "[gw1] linux -- Python ...".
 PYTEST_PROGRESS_RE = re.compile(
     r"^(?:\S+::.*? (?:PASSED|SKIPPED|XFAIL|XPASS)\b.*\[ *\d+%\]$"
     r"|\[gw\d+\] \[ *\d+%\] (?:PASSED|SKIPPED|XFAIL|XPASS) \S+::)"
@@ -50,7 +50,7 @@ PYTEST_HEADER_RE = re.compile(
     r"^(=+ test session starts =+$|platform \S+ -- Python |cachedir: |rootdir: |configfile: "
     r"|testpaths: |plugins: |collecting \.\.\. |collected \d+ items?"
     r"|(?:created|initialized|ready|collecting): \d+/\d+ workers?\s*$"
-    r"|\d+ workers? \[\d+ items?\]\s*$|scheduling tests via \w+\s*$|\[gw\d+\] (?:\S+ )?Python )"
+    r"|\d+ workers? \[\d+ items?\]\s*$|scheduling tests via \w+\s*$|\[gw\d+\] (?:\S+ )?(?:-- )?Python )"
 )
 
 # GitHub masks registered secrets in logs, but not values derived from them or

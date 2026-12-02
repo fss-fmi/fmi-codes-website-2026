@@ -36,6 +36,8 @@ from limits.storage import storage_from_string
 from limits.strategies import MovingWindowRateLimiter
 
 import redis
+from tests import redis_proxy
+from tests.conftest import _give_this_worker_its_own_redis_db
 from tests.redis_proxy import RedisProxy
 
 REDIS_URL = os.environ.get("REDIS_URL")
@@ -102,6 +104,50 @@ def test_the_proxy_port_sits_below_the_ephemeral_range():
         assert proxy.port < _ephemeral_port_floor()
     finally:
         proxy.close()
+
+
+def test_each_xdist_worker_draws_proxy_ports_from_its_own_slice(monkeypatch):
+    monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", "4")
+    slices = []
+    for worker in ("gw0", "gw1", "gw2", "gw3"):
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
+        slices.append(set(redis_proxy._ports_for_this_worker()))
+    every_port = set(redis_proxy._PORTS_BELOW_EPHEMERAL)
+    assert sum(map(len, slices)) == len(set().union(*slices)) == len(every_port)
+    assert set().union(*slices) == every_port
+
+
+@pytest.mark.parametrize(
+    ("url", "worker", "expected"),
+    [
+        ("redis://localhost:6379", "gw0", "redis://localhost:6379/1"),
+        (
+            "rediss://:p%40ss@h:6380/7?db=3&ssl_ca_certs=/etc/ca.pem&db=5",
+            "gw3",
+            "rediss://:p%40ss@h:6380/4?ssl_ca_certs=/etc/ca.pem",
+        ),
+    ],
+)
+def test_each_xdist_worker_gets_its_own_redis_db(monkeypatch, url, worker, expected):
+    monkeypatch.setenv("REDIS_URL", url)
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
+    _give_this_worker_its_own_redis_db()
+    assert os.environ["REDIS_URL"] == expected
+
+
+def test_a_serial_run_keeps_its_redis_url(monkeypatch):
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/5?db=2")
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    _give_this_worker_its_own_redis_db()
+    assert os.environ["REDIS_URL"] == "redis://localhost:6379/5?db=2"
+
+
+@pytest.mark.parametrize("url", ["unix:///tmp/redis.sock", "redis+sentinel://h:26379/m"])
+def test_a_worker_refuses_a_redis_url_it_cannot_split(monkeypatch, url):
+    monkeypatch.setenv("REDIS_URL", url)
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    with pytest.raises(RuntimeError, match="redis:// or rediss://"):
+        _give_this_worker_its_own_redis_db()
 
 
 def test_a_refuse_frees_the_port_even_when_nothing_connects_before_up():

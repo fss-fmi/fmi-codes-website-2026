@@ -104,6 +104,11 @@ def db_url():
         if parts.scheme not in ("postgresql", "postgres"):
             raise ValueError("TEST_DATABASE_URL must be a postgresql:// URL to run with xdist")
         name = f"{unquote(parts.path.lstrip('/'))}_{worker}"
+        if len(name.encode()) > 63:
+            raise ValueError(
+                f"worker database {name!r} is past Postgres's 63-byte name limit, which would "
+                "cut every worker's name to the same one; use a shorter TEST_DATABASE_URL name"
+            )
         conn.autocommit = True
         with conn.cursor() as cur:
             cur.execute(

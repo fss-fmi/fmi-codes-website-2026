@@ -35,7 +35,14 @@ def _give_this_worker_its_own_redis_db():
             f"xdist worker {worker} would need Redis DB {db}, past the default 16 (0 to 15). "
             "Run with fewer workers."
         )
-    os.environ["REDIS_URL"] = urlunsplit(urlsplit(url)._replace(path=f"/{db}"))
+    parts = urlsplit(url)
+    if parts.scheme not in ("redis", "rediss"):
+        raise RuntimeError(
+            f"REDIS_URL must be a redis:// or rediss:// URL to run with xdist, not {parts.scheme}://"
+        )
+    # A db query beats the path in redis-py, so it goes; the other parameters stay as written.
+    query = "&".join(p for p in parts.query.split("&") if p and p.split("=", 1)[0] != "db")
+    os.environ["REDIS_URL"] = urlunsplit(parts._replace(path=f"/{db}", query=query))
 
 
 _give_this_worker_its_own_redis_db()
