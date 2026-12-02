@@ -5,17 +5,47 @@ Strategy:
 - The database connection pool is patched out so tests never need a real Postgres
   instance.  Individual tests can inject their own execute_query side-effects via
   the `mock_db` fixture.
+- Under pytest-xdist each worker gets its own Redis DB number (gw0 uses 1, gw1 uses 2, ...),
+  so workers never see each other's keys; a serial run keeps the URL's own DB.
 """
 
+import os
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
 # Make sure `backend/` is on sys.path so that `from app... import ...` works.
 BACKEND_DIR = Path(__file__).parent.parent / "backend"
 sys.path.insert(0, str(BACKEND_DIR))
+
+
+def _give_this_worker_its_own_redis_db():
+    # At import, before collection: several test modules copy REDIS_URL when they are imported.
+    # REDIS_SENTINELS wins over REDIS_URL in the app and is not isolated here.
+    worker = os.environ.get("PYTEST_XDIST_WORKER")
+    url = os.environ.get("REDIS_URL")
+    if not worker or not url:
+        return
+    db = int(worker.removeprefix("gw")) + 1
+    if db > 15:
+        raise RuntimeError(
+            f"xdist worker {worker} would need Redis DB {db}, past the default 16 (0 to 15). "
+            "Run with fewer workers."
+        )
+    parts = urlsplit(url)
+    if parts.scheme not in ("redis", "rediss"):
+        raise RuntimeError(
+            f"REDIS_URL must be a redis:// or rediss:// URL to run with xdist, not {parts.scheme}://"
+        )
+    # A db query beats the path in redis-py, so it goes; the other parameters stay as written.
+    query = "&".join(p for p in parts.query.split("&") if p and p.split("=", 1)[0] != "db")
+    os.environ["REDIS_URL"] = urlunsplit(parts._replace(path=f"/{db}", query=query))
+
+
+_give_this_worker_its_own_redis_db()
 
 
 @pytest.fixture(autouse=True)

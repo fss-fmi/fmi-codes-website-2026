@@ -786,8 +786,55 @@ PYTEST_V_LOG = "\n".join(
     ]
 )
 
+PYTEST_XDIST_LOG = "\n".join(
+    [
+        "2026-12-02T00:58:00.0Z ##[group]Run pytest tests/e2e/ -v -n 4 --dist worksteal",
+        "2026-12-02T00:58:00.1Z ##[endgroup]",
+        "2026-12-02T00:58:00.2Z ============================= test session starts ==============================",
+        "2026-12-02T00:58:00.3Z platform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.6.0 -- /usr/bin/python",
+        "2026-12-02T00:58:00.4Z cachedir: .pytest_cache",
+        "2026-12-02T00:58:00.5Z rootdir: /srv/app",
+        "2026-12-02T00:58:00.6Z configfile: pytest.ini",
+        "2026-12-02T00:58:00.7Z plugins: xdist-3.8.0, flask-1.3.0",
+        "2026-12-02T00:58:00.8Z created: 4/4 workers",
+        "2026-12-02T00:58:00.9Z [gw0] linux Python 3.12.13 cwd: /srv/app",
+        "2026-12-02T00:58:01.0Z [gw0] Python 3.12.13 (main, Nov  4 2026) -- [GCC 13.3.0]",
+        "2026-12-02T00:58:01.1Z 4 workers [388 items]",
+        "2026-12-02T00:58:01.2Z ",
+        "2026-12-02T00:58:01.3Z scheduling tests via WorkStealingScheduling",
+        *(
+            f"2026-12-02T00:58:02.{i}Z [gw{i % 4}] [ {90 + i}%] PASSED "
+            f"tests/e2e/test_teams_e2e.py::TestTeams::test_{i} "
+            for i in range(6)
+        ),
+        "2026-12-02T00:58:02.6Z [gw3] [ 96%] PASSED tests/e2e/test_x.py::test_ctx[git clone x-y] ",
+        "2026-12-02T00:58:02.7Z [gw2] [ 97%] SKIPPED tests/e2e/test_x.py::test_redis ",
+        "2026-12-02T00:58:02.8Z [gw0] [ 98%] XFAIL tests/e2e/test_x.py::test_known ",
+        "2026-12-02T00:58:02.9Z [gw1] [ 50%] FAILED tests/e2e/test_auth_e2e.py::TestLogin::test_live ",
+        "2026-12-02T00:58:03.0Z [gw2] [100%] PASSED tests/e2e/test_teams_e2e.py::TestTeams::test_last ",
+        "2026-12-02T00:58:03.1Z =================================== FAILURES ===================================",
+        "2026-12-02T00:58:03.1Z _____________________________ TestLogin.test_live ______________________________",
+        "2026-12-02T00:58:03.1Z [gw1] linux -- Python 3.12.13 /opt/hostedtoolcache/Python/3.12.13/x64/bin/python",
+        "2026-12-02T00:58:03.2Z E       AssertionError: deliberate failure",
+        "2026-12-02T00:58:03.3Z FAILED tests/e2e/test_auth_e2e.py::TestLogin::test_live - AssertionError",
+        "2026-12-02T00:58:03.4Z ======================== 1 failed, 387 passed in 41.20s ========================",
+        "2026-12-02T00:58:03.5Z ##[error]Process completed with exit code 1.",
+    ]
+)
+
 
 class TestPytestProgress:
+    def test_xdist_progress_and_worker_header_lines_are_dropped(self):
+        assert ci_alerts.log_tail(PYTEST_XDIST_LOG).splitlines() == [
+            "[gw1] [ 50%] FAILED tests/e2e/test_auth_e2e.py::TestLogin::test_live ",
+            "=================================== FAILURES ===================================",
+            "_____________________________ TestLogin.test_live ______________________________",
+            "E       AssertionError: deliberate failure",
+            "FAILED tests/e2e/test_auth_e2e.py::TestLogin::test_live - AssertionError",
+            "======================== 1 failed, 387 passed in 41.20s ========================",
+            "Error: Process completed with exit code 1.",
+        ]
+
     def test_passed_skipped_and_xfail_lines_are_dropped(self):
         tail = ci_alerts.log_tail(PYTEST_V_LOG)
         for noise in (

@@ -50,16 +50,59 @@ jobs:
       - name: Install dependencies
         run: pip install -r backend/requirements.txt
 
+      # -n 4, never auto: each worker takes its own Redis DB (16 in all) and about 8 of
+      # Postgres's 100 connections.
       - name: Run unit tests
         env:
           REDIS_URL: redis://localhost:6379
-        run: pytest tests/ --ignore=tests/e2e -v
+        run: pytest tests/ --ignore=tests/e2e -v -n 4 --dist worksteal --junitxml=test-results/unit.xml
 
       - name: Run E2E tests
         env:
           TEST_DATABASE_URL: postgresql://ci_user:ci_password@localhost:5432/fmi_hackathon_db
           REDIS_URL: redis://localhost:6379
-        run: pytest tests/e2e/ -v
+        run: pytest tests/e2e/ -v -n 4 --dist worksteal --junitxml=test-results/e2e.xml
+
+      - name: Every test ran once and none skipped unexpectedly
+        run: |
+          python3 - <<'EOF'
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          suites = {"unit": ["tests/", "--ignore=tests/e2e"], "e2e": ["tests/e2e/"]}
+          problems = []
+          for suite, args in suites.items():
+              collect = subprocess.run(
+                  [sys.executable, "-m", "pytest", *args, "--collect-only", "-q", "--color=no", "-o", "addopts="],
+                  capture_output=True,
+                  text=True,
+              )
+              found = re.search(r"^(\d+) tests? collected", collect.stdout, re.M)
+              if collect.returncode != 0 or not found:
+                  problems.append(f"{suite}: collect-only failed\n{collect.stdout[-2000:]}{collect.stderr[-2000:]}")
+                  continue
+              runs = {}
+              for case in ET.parse(f"test-results/{suite}.xml").iter("testcase"):
+                  key = (case.get("classname"), case.get("name"))
+                  runs[key] = runs.get(key, 0) + 1
+                  for child in case:
+                      if child.tag in ("failure", "error"):
+                          problems.append(f"{suite}: {key}: {child.tag}")
+                      elif child.tag == "skipped" and (
+                          suite == "e2e" or not key[0].startswith("tests.test_sentinel_live")
+                      ):
+                          problems.append(f"{suite}: {key}: skipped")
+              problems += [f"{suite}: {key} ran {n} times" for key, n in runs.items() if n > 1]
+              ran, collected = sum(runs.values()), int(found.group(1))
+              print(f"{suite}: {ran} in the report, {collected} collected")
+              if ran != collected:
+                  problems.append(f"{suite}: {ran} in the report but {collected} collected")
+          for line in problems:
+              print(line)
+          sys.exit(1 if problems else 0)
+          EOF
 
   redis-sentinel:
     name: Redis Sentinel

@@ -7,6 +7,7 @@
 - cut():   drops every open connection now, whatever the mode, to kill Redis mid-request.
 """
 
+import os
 import random
 import socket
 import threading
@@ -127,13 +128,24 @@ def _bind(port: int) -> socket.socket:
     return listener
 
 
+def _ports_for_this_worker() -> range:
+    # Under pytest-xdist each worker draws from its own stride of the range, so a port one
+    # worker's refuse() frees can't go to another worker's new proxy before up() rebinds it.
+    worker = os.environ.get("PYTEST_XDIST_WORKER")
+    count = os.environ.get("PYTEST_XDIST_WORKER_COUNT")
+    if not worker or not count:
+        return _PORTS_BELOW_EPHEMERAL
+    return _PORTS_BELOW_EPHEMERAL[int(worker.removeprefix("gw")) :: int(count)]
+
+
 def _bind_below_ephemeral() -> tuple[socket.socket, int]:
-    for port in random.sample(_PORTS_BELOW_EPHEMERAL, _BIND_ATTEMPTS):
+    ports = _ports_for_this_worker()
+    for port in random.sample(ports, _BIND_ATTEMPTS):
         try:
             return _bind(port), port
         except OSError:
             continue
-    raise OSError(f"no free port in {_PORTS_BELOW_EPHEMERAL} after {_BIND_ATTEMPTS} tries")
+    raise OSError(f"no free port in {ports} after {_BIND_ATTEMPTS} tries")
 
 
 def _close(sock: socket.socket) -> None:
