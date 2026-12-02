@@ -31,6 +31,9 @@ RIGHT_GUESS = "right-guess-1234"
 NEW_GUESS = "brand-new-guess-5678"
 FAST_HASH = bcrypt.hashpw(RIGHT_GUESS.encode(), bcrypt.gensalt(rounds=4)).decode()
 BUSY = "The server is busy. Wait a moment and try again."
+# Well under the 2 s a waiter sleeps, with room for CI running this file next to 3 other
+# pytest-xdist workers, where 0.1 s could flake.
+AT_ONCE = 0.5
 
 
 @pytest.fixture()
@@ -157,7 +160,7 @@ def test_a_full_waiting_room_sheds_at_once(slots):
         begun = time.monotonic()
         with pytest.raises(HashSlotsFullError), hash_slot():
             pass
-        assert time.monotonic() - begun < 0.1
+        assert time.monotonic() - begun < AT_ONCE
     assert _shed_count("waiting_room_full") == before + 1
 
 
@@ -204,7 +207,7 @@ def test_a_slot_frees_when_the_hash_raises(slots):
     begun = time.monotonic()
     with hash_slot():
         pass
-    assert time.monotonic() - begun < 0.1
+    assert time.monotonic() - begun < AT_ONCE
 
 
 @needs_flock
@@ -234,7 +237,7 @@ def test_a_killed_worker_frees_its_slot(slots):
         begun = time.monotonic()
         with hash_slot():
             pass
-        assert time.monotonic() - begun < 0.1
+        assert time.monotonic() - begun < AT_ONCE
     finally:
         holder.kill()
         holder.wait(5)

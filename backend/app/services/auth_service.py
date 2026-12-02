@@ -13,6 +13,9 @@ from app.utils.hash_slots import hash_slot
 
 logger = logging.getLogger(__name__)
 
+# Read at call time so the E2E suite can lower it on this module (tests/e2e/conftest.py).
+BCRYPT_ROUNDS = 12
+
 
 def hash_password(password: str, *, shed: bool = True) -> str:
     """Hash a password using bcrypt, inside one of the pod's hash slots.
@@ -20,7 +23,7 @@ def hash_password(password: str, *, shed: bool = True) -> str:
     Raises HashSlotsFullError (answered 429) when every slot stays busy. shed=False is for
     hashes a worker runs while it boots, which must never fail.
     """
-    salt = bcrypt.gensalt(rounds=12)
+    salt = bcrypt.gensalt(rounds=BCRYPT_ROUNDS)
     with hash_slot() if shed else nullcontext():
         return bcrypt.hashpw(password.encode(), salt).decode()
 

@@ -102,16 +102,17 @@ On the login page pick the role first (the role buttons, or the **SIGN IN AS** d
 
 Run everything from the **repo root**.
 
-| What                          | Command                                                             |
-| ----------------------------- | ------------------------------------------------------------------- |
-| Backend unit tests (no DB)    | `pytest tests/ --ignore=tests/e2e`                                  |
-| Backend API integration tests | `pytest tests/e2e/`                                                 |
-| One file                      | `pytest tests/test_matching.py`                                     |
-| One test by name              | `pytest -k "test_captain_leaving_disbands_team"`                    |
-| Frontend tests                | `cd frontend && npm test`                                           |
-| One frontend file             | `cd frontend && npx vitest run src/pages/auth/ProfilePage.test.tsx` |
+| What                                     | Command                                                             |
+| ---------------------------------------- | ------------------------------------------------------------------- |
+| Backend unit tests (no DB)               | `pytest tests/ --ignore=tests/e2e`                                  |
+| Backend API integration tests            | `pytest tests/e2e/`                                                 |
+| One file                                 | `pytest tests/test_matching.py`                                     |
+| One test by name                         | `pytest -k "test_captain_leaving_disbands_team"`                    |
+| Either suite on 4 workers, as CI runs it | add `-n 4` (pytest-xdist)                                           |
+| Frontend tests                           | `cd frontend && npm test`                                           |
+| One frontend file                        | `cd frontend && npx vitest run src/pages/auth/ProfilePage.test.tsx` |
 
-The integration tests need an existing `fmi_hackathon_2026_test` database at `postgresql://postgres:postgres@localhost:5432/` (override with `TEST_DATABASE_URL`). The schema is applied automatically; if Postgres is unreachable the whole folder skips. See [Testing](testing.md) for fixtures and patterns.
+The integration tests need an existing `fmi_hackathon_2026_test` database at `postgresql://postgres:postgres@localhost:5432/` (override with `TEST_DATABASE_URL`). The schema is applied automatically; if Postgres is unreachable the whole folder skips. With `-n 4` each worker creates its own `fmi_hackathon_2026_test_gwN` database, so the user needs `CREATEDB`. See [Testing](testing.md#running-tests) for fixtures, patterns and how workers split Redis.
 
 ## Lint and format
 

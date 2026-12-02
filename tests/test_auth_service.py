@@ -6,6 +6,8 @@ Covers:
 - Expired / tampered token rejection
 """
 
+import os
+import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -40,6 +42,30 @@ class TestPasswordHashing:
         """bcrypt uses a random salt, so hashes should not collide."""
         pw = "samepassword"
         assert auth_service.hash_password(pw) != auth_service.hash_password(pw)
+
+    def test_production_hashes_and_the_login_dummy_use_cost_12(self):
+        """A fresh process, because the E2E conftest lowers the cost for the whole pytest run."""
+        code = (
+            "from app.services.auth_service import hash_password\n"
+            "from app.routes import auth\n"
+            "print(hash_password('x', shed=False)[:7])\n"
+            "print(auth._DUMMY_HASH[:7])\n"
+        )
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("HASH_SLOTS", "PROMETHEUS_MULTIPROC_DIR")
+        }
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=BACKEND_DIR,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split() == ["$2b$12$", "$2b$12$"]
 
 
 class TestPasswordVerification:
