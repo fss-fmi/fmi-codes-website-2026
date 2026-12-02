@@ -181,7 +181,7 @@ redis_cli() {
 }
 
 rotate_redis() {
-  local new old replicas master_set pods pod roles masters master_pod sentinel_master ready n
+  local new old replicas master_set pods pod roles masters master_pod replica_pods sentinel_master ready n
   kubectl -n "$NAMESPACE" get secret "$REDIS_SECRET" >/dev/null 2>&1 || die "secret $REDIS_SECRET not found."
   kubectl -n "$NAMESPACE" get statefulset "$REDIS_STS" >/dev/null 2>&1 || die "statefulset $REDIS_STS not found."
   # From the manifests, not the live StatefulSet: a re-run after dying mid-way
@@ -230,17 +230,30 @@ rotate_redis() {
   pods="$(kubectl -n "$NAMESPACE" get pods -o name | grep "^pod/$REDIS_STS-" | sed 's#^pod/##')"
   masters=0
   master_pod=""
+  replica_pods=""
   for pod in $pods; do
     [ "$(redis_cli "$pod" "$new" ping 2>/dev/null)" = "PONG" ] || die "$pod does not accept the new password."
     [ "$(redis_cli "$pod" "$old" ping 2>&1)" != "PONG" ] || die "$pod still accepts the old password."
     roles="$(redis_cli "$pod" "$new" info replication | tr -d '\r')"
     case "$roles" in
       *role:master*) masters=$((masters + 1)); master_pod="$pod" ;;
-      *master_link_status:up*) ;;
-      *) die "$pod is a replica that is not linked to its master." ;;
+      *) replica_pods="$replica_pods $pod" ;;
     esac
   done
   [ "$masters" = "1" ] || die "expected exactly one Redis master, found $masters."
+
+  # Ready only means a replica answers PING: the master holds a full resync back
+  # for repl-diskless-sync-delay (5 s) to batch replicas, so the link comes later.
+  for pod in $replica_pods; do
+    ready=false
+    for _ in $(seq 1 30); do
+      case "$(redis_cli "$pod" "$new" info replication 2>/dev/null | tr -d '\r')" in
+        *master_link_status:up*) ready=true; break ;;
+      esac
+      sleep 2
+    done
+    [ "$ready" = "true" ] || die "$pod is a replica that did not link to its master within 60s."
+  done
 
   # Compare against the real master: a Sentinel holding the wrong password still
   # answers, with "NOAUTH" as the master's host.
