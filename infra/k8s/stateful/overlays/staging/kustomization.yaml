@@ -1,0 +1,22 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: fmi-codes-staging
+resources:
+  - ../../base
+# Teardown deletes everything this tier applied by this label.
+labels:
+  - pairs:
+      app.kubernetes.io/managed-by: deploy-stateful
+patches:
+  - path: postgres-resources-patch.yaml
+    target:
+      kind: StatefulSet
+      name: postgres
+configMapGenerator:
+  - name: postgres-config
+    files:
+      - postgresql.conf
+  # The database and role 00-init.sh creates; they must equal the backend's DB_NAME and DB_USER.
+  - name: postgres-app
+    envs:
+      - postgres.env

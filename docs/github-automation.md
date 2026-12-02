@@ -238,7 +238,7 @@ posted.
 
 `.github/workflows/slack-ci-alerts.yaml` (logic in `.github/scripts/ci_alerts.py`) is the one
 handler for finished runs of CI, Build and Push Docker Image, Docs, Open PR for Flux image
-bump, Migrate database and Promote to production. A workflow renamed or added there must be
+bump, Migrate database, Promote to production and Stateful tier. A workflow renamed or added there must be
 listed in its `workflow_run.workflows` by its exact `name:`.
 
 - **Failure** (also `timed_out`): one alert in `#actions-notifications` with the workflow,

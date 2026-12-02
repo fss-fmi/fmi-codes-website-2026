@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Applied by scripts/deploy-stateful.sh, never by Flux. No Namespace object: base/app owns it
+# under Flux, and deleting it would take every PVC in it.
+resources:
+  - postgres.yaml
+  - redis.yaml
+configMapGenerator:
+  - name: postgres-init
+    files:
+      - 00-init.sh=postgres-init.sh
+  - name: redis-scripts
+    files:
+      - lib.sh=redis-lib.sh
+      - redis-start.sh
+      - sentinel-start.sh
+      - redis-prestop.sh
+      - sentinel-prestop.sh

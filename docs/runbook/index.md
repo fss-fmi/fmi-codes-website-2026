@@ -2,7 +2,7 @@
 
 The app runs on a self-hosted single-node **k3s** cluster. Staging and prod share the
 node, isolated by namespace, built from one shared `base/` via Kustomize overlays.
-Postgres and Redis come from Bitnami Helm charts; app secrets are SOPS-encrypted in git;
+Postgres and Redis run official images from our own manifests; app secrets are SOPS-encrypted in git;
 Flux does GitOps continuous deploy (auto to staging, manual promote to prod).
 
 **Platform:** Debian/Ubuntu Linux, or WSL2 Ubuntu on a Windows dev box. Not macOS, not
@@ -16,9 +16,9 @@ infra/k8s/
                  deploy-stateful, deploy-app, deploy-ingress, deploy-observability,
                  flux-bootstrap, tailscale-oauth, apply-config, rotate-secret,
                  rotate-datastore-password, render-migrate-job, test-prometheus-rules,
-                 test-monitoring-rbac
+                 test-monitoring-rbac, test-stateful
                  scripts/lib/ shared helpers the scripts source (slack-webhooks, flux-relay,
-                 tailscale-client, sops-keys, rollout)
+                 tailscale-client, sops-keys, rollout, stateful)
   base/          environment-agnostic manifests
                    base/app/     namespace, backend, frontend
                    base/ingress/ security-headers, ingress
@@ -31,7 +31,8 @@ infra/k8s/
                    overlays/prod/ingress/ prod's edge plus cloudflared, the Cloudflare Tunnel
                    overlays/staging/  namespace fmi-codes-staging, any host, no TLS (Tailscale holds it)
                    overlays/staging/tailnet/ staging's Tailscale Ingress (namespace ingress-nginx-staging)
-  helm-values/   Bitnami postgresql + redis values (prod)
+  stateful/      Postgres + Redis Sentinel: base/, overlays/prod/, overlays/staging/ (applied by
+                 deploy-stateful, never by Flux)
   secrets/       prod secrets, grafana-secret, alertmanager-slack, flux-relay-slack, cloudflared-tunnel,
                  mentors-seed .enc.yaml (SOPS);
                  staging's live in overlays/staging/secrets/, with the only tailscale-oauth
@@ -350,14 +351,20 @@ sudo rm -rf /var/lib/rancher/k3s`), or too little memory (raise it in `.wslconfi
 bash infra/k8s/scripts/deploy-stateful.sh   # ENV=prod|staging
 ```
 
-`helm upgrade --install`s Bitnami Postgres (single primary, PVC) and Redis (3 nodes, 1 master
-and 2 replicas, each with a Sentinel; master set `mymaster`, quorum 2). On first run it generates two
-in-cluster Secrets with random passwords — `fmi-codes-db` and `fmi-codes-redis` — and the
-charts consume them via `existingSecret`. Re-runs leave them untouched. `schema.sql` is
-loaded into the `postgres-initdb` ConfigMap and run once by Postgres `initdb`.
+Applies `infra/k8s/stateful/overlays/<env>` with `kubectl apply -k` and waits for both
+StatefulSets: Postgres (`postgres-0`, one instance, PVC `pgdata-postgres-0`) and Redis
+(`redis-node-0` to `-2`, 1 master and 2 replicas, each with a Sentinel; master set `mymaster`,
+quorum 2), on the official `postgres` and `redis` images pinned by tag and digest
+([ADR-022](../adr/022-official-images-own-stateful-manifests.md)). On first run it generates two in-cluster
+Secrets with random passwords, `fmi-codes-db` and `fmi-codes-redis`, which the pods read.
+Re-runs leave them untouched and restart nothing that didn't change. `schema.sql` is loaded
+into the `postgres-initdb` ConfigMap and run once, on an empty volume, as `fmi_app`, so the
+app role owns the database and every table. The script refuses to run while the old Bitnami
+Helm releases are there ([Moving off the Bitnami charts](#moving-off-the-bitnami-charts)).
 
 Prod's Postgres runs with `max_connections = 250`, a 1-CPU request, no CPU limit and a 2Gi
-memory limit (`helm-values/postgresql-values.yaml`); staging's with 150 and 1Gi. The
+memory limit (`stateful/overlays/prod/postgresql.conf` and the base StatefulSet); staging's
+with 150 and 1Gi (its overlay). The
 backend's pools have to fit: each Gunicorn worker keeps up to `DB_POOL_MAX` connections (8,
 one per thread, in the backend ConfigMap), 4 workers a pod, and a rollout runs its surge pod
 (`maxSurge: 1`) on top of the old ones while one old pod is still draining (its 10 s
@@ -366,12 +373,12 @@ and an operator. That is 202 on prod and 138 on staging, and
 `tests/test_capacity_budget.py` fails when the pods outgrow `max_connections` or the pool
 drops below the thread count. Under heavy load more old pods can drain at once (three is 266
 on prod), so don't roll out prod during the registration rush
-([Rollouts](../deployment.md#rollouts)). A change to these values reaches a running database
+([Rollouts](../deployment.md#rollouts)). A change to these settings reaches a running database
 only by re-running this script, which restarts the Postgres pod for a few seconds, so do it
 well before registration opens. The backend needs no restart after it: each checkout pings its
 pooled connection and replaces the ones the restart killed (#277).
 
-Both values files also set Postgres's TCP keepalives (30 s idle, 10 s probes, 3 probes) and
+Both `postgresql.conf` files also set Postgres's TCP keepalives (30 s idle, 10 s probes, 3 probes) and
 `tcp_user_timeout = 10000`, the same values the backend's connections use
 (`CONNECT_OPTIONS` in `backend/app/database.py`, checked by `tests/test_connection_timeouts.py`).
 Without them Postgres keeps a silently vanished client's session, and its locks, for about 2 h
@@ -399,10 +406,95 @@ without the other and you get `password authentication failed`. Always delete th
 To change a password without wiping data, use
 [`rotate-datastore-password.sh`](secrets.md#db-and-redis-passwords).
 
-> Images pull from `docker.io/bitnamilegacy/*`, not `bitnami/*` — Bitnami archived the free
-> tier in Aug 2025. Don't "correct" them back; the `bitnami/*` tags no longer resolve and
-> pods `ErrImagePull`. `bitnamilegacy` is frozen (no patches) — migrating to maintained
-> images is future work.
+#### Patch Postgres and Redis
+
+The images are pinned by tag and digest and never move by themselves. Check for a new patch
+release of Postgres 16 and Redis 7.4 every month and before every event
+(`postgres:16.N-bookworm`, `redis:7.4.N-bookworm` on Docker Hub):
+
+1. Read the release notes for anything a restart doesn't cover (a Postgres fix sometimes
+   asks for a `REINDEX`).
+2. Take the tag's multi-arch index digest: the `Digest:` line of
+   `docker buildx imagetools inspect postgres:16.N-bookworm`, or the tag's page on Docker Hub.
+3. Replace the pinned `tag@digest` everywhere the tests hold equal: Postgres in
+   `stateful/base/postgres.yaml`, `templates/db-migrate-job.yaml` and the restore command in
+   [Restore a migration backup](#restore-a-migration-backup); Redis in
+   `stateful/base/redis.yaml` (both containers) and `tests/sentinel/compose.yaml`.
+4. Open a PR. The **Stateful tier** CI job runs the new images on k3d.
+5. After the merge, run this script with `ENV=staging`, check staging, then `ENV=prod` well
+   before registration opens: it restarts Postgres for a few seconds and Redis pod by pod,
+   each master handing over to a replica before its pod stops.
+
+A new major version (Postgres 17, Redis 8) is not a patch: it needs a dump and restore like
+the move below, and its own decision.
+
+#### Moving off the Bitnami charts
+
+A cluster bootstrapped before ADR-022 runs this tier from the Bitnami Helm releases `postgres`
+and `redis`, and this script refuses to touch it: applying over them would fail halfway on
+immutable fields. The move is a dump and restore. Postgres is down for a few minutes and Redis
+starts empty (the app keeps working without it, ADR-003). Empty includes the logout blocklist:
+a token logged out before the move works again until it expires (`JWT_EXPIRY_DAYS`, 3 days by
+default), while a password change still ends older sessions, since that lives in Postgres. If
+a logged-out token must stay dead, rotate `JWT_SECRET_KEY` after the move, which logs everyone
+out ([Rotate a secret](secrets.md#rotate-a-secret)). Run it on the cluster machine from
+the repo root on an up-to-date `main`, staging first (prod was never bootstrapped on the
+charts):
+
+```bash
+NS=fmi-codes-staging; DB=fmi_hackathon_2026_staging; KS=fmi-codes-staging
+# prod: NS=fmi-codes; DB=fmi_hackathon_2026; KS=fmi-codes
+# Each reads its password from the Secret and sends it as stdin's first line.
+app() { { kubectl -n $NS get secret fmi-codes-db -o jsonpath='{.data.password}' | base64 -d; echo; [ -t 0 ] || cat; } |
+  kubectl -n $NS exec -i postgres-0 -- sh -c 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -h 127.0.0.1 -U fmi_app -v ON_ERROR_STOP=1 "$@"' sh "$@"; }
+admin() { { kubectl -n $NS get secret fmi-codes-db -o jsonpath='{.data.postgres-password}' | base64 -d; echo; [ -t 0 ] || cat; } |
+  kubectl -n $NS exec -i postgres-0 -- sh -c 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 "$@"' sh "$@"; }
+
+# 1. Stop every writer (Flux would scale the backend back, so suspend it first) and note
+#    the row counts to compare after the restore.
+flux suspend kustomization $KS -n flux-system
+kubectl -n $NS scale deployment/backend --replicas=0
+kubectl -n $NS wait --for=delete pod -l app.kubernetes.io/name=fmi-codes-backend --timeout=120s
+app -d $DB -tAc "SELECT (SELECT count(*) FROM participants), (SELECT count(*) FROM teams), (SELECT count(*) FROM schema_migrations)"
+
+# 2. Dump as the app role into a file on this machine; the last line must read
+#    '-- PostgreSQL database dump complete'.
+{ kubectl -n $NS get secret fmi-codes-db -o jsonpath='{.data.password}' | base64 -d; echo; } |
+  kubectl -n $NS exec -i postgres-0 -- sh -c 'IFS= read -r PGPASSWORD; export PGPASSWORD; PGOPTIONS="-c tcp_user_timeout=0" exec pg_dump -h 127.0.0.1 -U fmi_app --no-owner --no-privileges "$1"' sh $DB > stateful-move.sql
+tail -n 3 stateful-move.sql
+
+# 3. Remove the charts. The Secrets stay (the charts only read them), so do the old PVCs.
+helm -n $NS uninstall postgres redis
+kubectl -n $NS wait --for=delete pod/postgres-0 pod/redis-node-0 pod/redis-node-1 pod/redis-node-2 --timeout=180s
+
+# 4. Deploy this tier. initdb creates the database from schema.sql, empty.
+ENV=staging bash infra/k8s/scripts/deploy-stateful.sh   # ENV=prod for prod
+
+# 5. Swap that database for the dump: recreate it empty, owned by fmi_app, and restore as fmi_app.
+admin -d postgres -c "DROP DATABASE $DB" -c "CREATE DATABASE $DB OWNER fmi_app"
+app -d $DB -q < stateful-move.sql
+
+# 6. Check: fmi_app owns every table (one line, the schema's table count), and the counts
+#    match step 1.
+admin -d $DB -tAc "SELECT tableowner, count(*) FROM pg_tables WHERE schemaname = 'public' GROUP BY 1"
+app -d $DB -tAc "SELECT (SELECT count(*) FROM participants), (SELECT count(*) FROM teams), (SELECT count(*) FROM schema_migrations)"
+
+# 7. Start the backend again through Flux and check both datastores.
+flux resume kustomization $KS -n flux-system
+kubectl -n $NS rollout status deployment/backend --timeout=300s
+kubectl -n $NS exec deploy/backend -c backend -- python -c "import urllib.request; print(urllib.request.urlopen('http://localhost:5001/api/health/ready').read().decode())"
+kubectl -n $NS exec redis-node-0 -c sentinel -- redis-cli -p 26379 SENTINEL get-master-addr-by-name mymaster
+
+# 8. Only when all of that holds: delete the charts' volumes and the dump (it holds
+#    participants' personal data).
+kubectl -n $NS delete pvc data-postgres-0 redis-data-redis-node-0 redis-data-redis-node-1 redis-data-redis-node-2
+shred -u stateful-move.sql
+```
+
+Step 7 prints `{"db":"ok","redis":"ok"}` and
+`redis-node-0.redis-headless.<ns>.svc.cluster.local`. Until step 8 the charts' volumes still
+hold the old data and the dump is on disk, so if a step fails, stop and fix it there rather
+than deleting anything.
 
 ### 3 — App tier (backend + frontend)
 
@@ -926,8 +1018,8 @@ list them and restore one, mount the PVC in a throwaway pod:
 
 ```bash
 NS=fmi-codes   # or fmi-codes-staging
-kubectl -n $NS run restore --rm -it --image=postgres:16.4 \
-  --overrides='{"spec":{"volumes":[{"name":"b","persistentVolumeClaim":{"claimName":"db-migration-backups"}}],"containers":[{"name":"restore","image":"postgres:16.4","stdin":true,"tty":true,"command":["bash"],"volumeMounts":[{"name":"b","mountPath":"/backups"}]}]}}'
+kubectl -n $NS run restore --rm -it --image=postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37 \
+  --overrides='{"spec":{"volumes":[{"name":"b","persistentVolumeClaim":{"claimName":"db-migration-backups"}}],"containers":[{"name":"restore","image":"postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37","stdin":true,"tty":true,"command":["bash"],"volumeMounts":[{"name":"b","mountPath":"/backups"}]}]}}'
 # inside the pod:
 ls -l /backups
 ```
@@ -941,7 +1033,7 @@ The runner and the Job connect as `fmi_app`, which works because `fmi_app` owns 
 Confirm that on a live database with
 `{ kubectl -n $NS get secret fmi-codes-db -o jsonpath='{.data.password}' | base64 -d; echo; } | kubectl -n $NS exec -i postgres-0 -- sh -c 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -h 127.0.0.1 -U fmi_app -d <db> -c "\dt"'`
 (the Owner column). psql gets no password unless it is passed one (`fe_sendauth: no password supplied`),
-and the pod's `POSTGRES_PASSWORD` goes stale after `rotate-datastore-password.sh db`, so the current
+and the pod's `APP_DB_PASSWORD` goes stale after `rotate-datastore-password.sh db`, so the current
 one comes from the Secret as the first line of stdin.
 
 ## Verify a running deployment
@@ -1030,8 +1122,10 @@ kubectl -n fmi-codes delete deployment,service -l app.kubernetes.io/name=fmi-cod
 kubectl -n fmi-codes delete configmap fmi-codes-backend-config
 kubectl -n fmi-codes delete secret fmi-codes-app
 
-# Phase 2 — stateful (delete each Secret together with its PVC — matched pair):
-helm -n fmi-codes uninstall redis postgres
+# Phase 2: stateful (delete each Secret together with its PVC, a matched pair). Everything
+# deploy-stateful.sh applied carries its managed-by label; the PVCs go by instance:
+kubectl -n fmi-codes delete statefulset,service,poddisruptionbudget,networkpolicy,configmap \
+  -l app.kubernetes.io/managed-by=deploy-stateful
 kubectl -n fmi-codes delete pvc -l app.kubernetes.io/instance=postgres
 kubectl -n fmi-codes delete pvc -l app.kubernetes.io/instance=redis
 kubectl -n fmi-codes delete secret fmi-codes-db fmi-codes-redis

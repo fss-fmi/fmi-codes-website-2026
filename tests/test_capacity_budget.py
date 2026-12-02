@@ -10,16 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from tests.k8s_manifests import K8S, ROOT, overlay_value
+from tests.k8s_manifests import K8S, ROOT, STATEFUL_OVERLAYS, overlay_value
 
 BASE = K8S / "base" / "app" / "backend.yaml"
 GUNICORN = ROOT / "backend" / "gunicorn.conf.py"
 # Superuser slots (Postgres keeps 3), the migrate initContainer or Job, a backup and an operator.
 RESERVED_CONNECTIONS = 10
-POSTGRES_VALUES = {
-    "prod": K8S / "helm-values" / "postgresql-values.yaml",
-    "staging": K8S / "overlays" / "staging" / "postgresql-values.yaml",
-}
+POSTGRES_CONF = {env: STATEFUL_OVERLAYS / env / "postgresql.conf" for env in ("prod", "staging")}
 
 
 def _int(path: Path, pattern: str, default: int | None = None) -> int:
@@ -47,7 +44,7 @@ def _budget(env: str) -> tuple[int, int]:
     pods = replicas + 2 * surge
     workers = _int(GUNICORN, r"^workers = (\d+)$")
     pool = _config(env, r'^  DB_POOL_MAX: "(\d+)"$')
-    max_connections = _int(POSTGRES_VALUES[env], r"^\s*max_connections = (\d+)$", default=100)
+    max_connections = _int(POSTGRES_CONF[env], r"^max_connections = (\d+)$", default=100)
     return pods * workers * pool + RESERVED_CONNECTIONS, max_connections
 
 

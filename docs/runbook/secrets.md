@@ -267,11 +267,11 @@ or the output, and there is nothing to commit. **Never** delete the Secret toget
 PVC to "rotate" (the reset in [Phase 2](index.md#2--stateful-tier-postgres--redis-sentinel)): that
 wipes the data.
 
-| Target     | What the script does                                                                                                                                                                                                                                                                                                                 | What users notice                                                                                                                                                                                                                                           |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `db`       | Parks the new password in the Secret as `password-next`, runs `ALTER ROLE` as the superuser with a SCRAM hash computed locally (the plaintext never reaches Postgres or its logs), checks that the new password logs in and the old one is rejected, makes it live, restarts the backend.                                            | Nothing. For a few seconds old backend pods can't open _new_ connections; their pooled ones keep working. The migration initContainer and the manual migrate Job read the Secret when they start.                                                           |
-| `db-admin` | The same for the `postgres` superuser (`postgres-password`). Nothing in the app uses it, so nothing restarts.                                                                                                                                                                                                                        | Nothing.                                                                                                                                                                                                                                                    |
-| `redis`    | Scales the StatefulSet to 0 and deletes its pods, waits until **none** is left, updates the Secret, scales back to `replica.replicaCount` from the Helm values, checks that every node takes only the new password, there is exactly one master, the replicas are linked and every Sentinel names that master, restarts the backend. | **Redis is unavailable for about 25 to 30 s** (the run takes about 100 s). The app keeps working without it ([ADR-003](../adr/003-redis-optional-fail-open.md)): rate limits fall back to per-process, the logout blocklist is not checked and caches miss. |
+| Target     | What the script does                                                                                                                                                                                                                                                                                                                     | What users notice                                                                                                                                                                                                                                           |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `db`       | Parks the new password in the Secret as `password-next`, runs `ALTER ROLE` as the superuser with a SCRAM hash computed locally (the plaintext never reaches Postgres or its logs), checks that the new password logs in and the old one is rejected, makes it live, restarts the backend.                                                | Nothing. For a few seconds old backend pods can't open _new_ connections; their pooled ones keep working. The migration initContainer and the manual migrate Job read the Secret when they start.                                                           |
+| `db-admin` | The same for the `postgres` superuser (`postgres-password`). Nothing in the app uses it, so nothing restarts.                                                                                                                                                                                                                            | Nothing.                                                                                                                                                                                                                                                    |
+| `redis`    | Scales the StatefulSet to 0 and deletes its pods, waits until **none** is left, updates the Secret, scales back to the replica count in `stateful/base/redis.yaml`, checks that every node takes only the new password, there is exactly one master, the replicas are linked and every Sentinel names that master, restarts the backend. | **Redis is unavailable for about 25 to 30 s** (the run takes about 100 s). The app keeps working without it ([ADR-003](../adr/003-redis-optional-fail-open.md)): rate limits fall back to per-process, the logout blocklist is not checked and caches miss. |
 
 Why the Postgres password needs `ALTER ROLE`: it is stored in the database on the volume, so
 changing only the Secret breaks every new connection. Why Redis is stopped completely instead
@@ -285,16 +285,17 @@ the restart `redis-node-0` is the master, so writes that had not reached it befo
 
 **If a run dies halfway, run the same command again.** `db` and `db-admin` resume with the
 password parked in `<key>-next` (including when the `ALTER ROLE` already happened); `redis`
-reads the replica count from the values file, so it also repairs a Redis left at 0 replicas
+reads the replica count from the manifests, so it also repairs a Redis left at 0 replicas
 or stuck in `CrashLoopBackOff`.
 
 When to rotate: someone with cluster access leaves, a kubeconfig or machine is lost, or a
 password was exposed (pasted while debugging, in a screenshot). During the event prefer a quiet
 moment for `redis` because of the short degraded window; `db` and `db-admin` have no visible
-effect. Verified on a local k3s `v1.36.2` with the repo's chart versions and staging values:
-repeated rotations; resume before and after `ALTER ROLE`, from Redis at 0 replicas and from
-Redis in `CrashLoopBackOff`; a frozen unhealthy replica; failover afterward; data intact
-throughout.
+effect. Verified on a local k3s `v1.36.2` with the Bitnami charts: repeated rotations; resume
+before and after `ALTER ROLE`, from Redis at 0 replicas and from Redis in `CrashLoopBackOff`;
+a frozen unhealthy replica; failover afterward; data intact throughout. On the official images
+([ADR-022](../adr/022-official-images-own-stateful-manifests.md)) CI's **Stateful tier** job runs all three
+targets end to end on k3d whenever the tier or this script changes.
 
 ## Forking: use your own keys
 

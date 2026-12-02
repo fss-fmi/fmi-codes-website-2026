@@ -20,6 +20,7 @@ on:
       - Open PR for Flux image bump
       - Migrate database
       - Promote to production
+      - Stateful tier
     types: [completed]
 
 # Duplicate deliveries of one run attempt queue behind each other, so the second

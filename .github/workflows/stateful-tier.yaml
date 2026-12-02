@@ -1,0 +1,62 @@
+name: Stateful tier
+
+# Deploys the staging stateful tier on a throwaway k3d cluster and checks it end to end
+# (infra/k8s/scripts/test-stateful.sh). Not a required check: it runs only when these paths
+# change, and a required check that never runs would block every other PR.
+on:
+  pull_request:
+    paths:
+      - infra/k8s/stateful/**
+      - infra/k8s/scripts/deploy-stateful.sh
+      - infra/k8s/scripts/rotate-datastore-password.sh
+      - infra/k8s/scripts/test-stateful.sh
+      - infra/k8s/scripts/lib/stateful.sh
+      - infra/k8s/scripts/lib/rollout.sh
+      - backend/database/schema.sql
+      - .github/workflows/stateful-tier.yaml
+
+concurrency:
+  group: stateful-tier-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  k3d:
+    name: Stateful tier on k3d
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      K3D_VERSION: v5.9.0
+      K3D_SHA256: 06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0
+      # The k3s version bootstrap-k3s.sh installs.
+      K3S_IMAGE: rancher/k3s:v1.36.2-k3s1@sha256:6a47cea22c4b834d4ba72c89d291696b79ebe406251f90b446e4dff03513dd87
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install k3d
+        run: |
+          curl -sfL -o "$RUNNER_TEMP/k3d" "https://github.com/k3d-io/k3d/releases/download/$K3D_VERSION/k3d-linux-amd64"
+          echo "$K3D_SHA256  $RUNNER_TEMP/k3d" | sha256sum -c -
+          sudo install -m 0755 "$RUNNER_TEMP/k3d" /usr/local/bin/k3d
+
+      - name: Create the cluster
+        run: |
+          k3d cluster create stateful-ci --image "$K3S_IMAGE" --no-lb \
+            --k3s-arg "--disable=traefik@server:0" --wait --timeout 180s
+          kubectl wait --for=condition=Ready node --all --timeout=120s
+
+      - name: Deploy and check the staging stateful tier
+        run: bash infra/k8s/scripts/test-stateful.sh
+
+      - name: Cluster state
+        if: failure()
+        run: |
+          kubectl -n fmi-codes-staging get pods,pvc,svc,endpoints -o wide || true
+          kubectl -n fmi-codes-staging describe pods || true
+          for pod in postgres-0 redis-node-0 redis-node-1 redis-node-2; do
+            kubectl -n fmi-codes-staging logs "$pod" --all-containers --prefix --tail=200 || true
+          done
+          kubectl -n fmi-codes-staging get events --sort-by=.lastTimestamp || true

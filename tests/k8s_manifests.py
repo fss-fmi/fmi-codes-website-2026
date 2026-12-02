@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 K8S = ROOT / "infra" / "k8s"
+APP_OVERLAYS = K8S / "overlays"
+STATEFUL_OVERLAYS = K8S / "stateful" / "overlays"
 
 
 def _documents(text: str) -> list[str]:
@@ -51,9 +53,9 @@ def _patch_items(kustomization: str) -> list[dict[str, str]]:
     return items
 
 
-def patches_for(env: str, kind: str, name: str) -> list[str]:
+def patches_for(env: str, kind: str, name: str, overlays: Path = APP_OVERLAYS) -> list[str]:
     """The texts of the overlay's patches that Kustomize applies to that object, in order."""
-    overlay = K8S / "overlays" / env
+    overlay = overlays / env
     kustomization = (overlay / "kustomization.yaml").read_text(encoding="utf-8")
     for legacy in ("patchesStrategicMerge", "patchesJson6902"):
         assert not re.search(rf"^{legacy}:", kustomization, re.M), f"{env}: {legacy} isn't read"
@@ -78,24 +80,40 @@ def patches_for(env: str, kind: str, name: str) -> list[str]:
     return found
 
 
-def _find(text: str, pattern: str) -> int | None:
+def _find(text: str, pattern: str) -> str | None:
     match = re.search(pattern, text, re.M)
-    return int(match.group(1)) if match else None
+    return match.group(1) if match else None
+
+
+def base_document(base: Path, kind: str, name: str) -> str:
+    docs = [doc for doc in _documents(base.read_text(encoding="utf-8")) if _is(doc, kind, name)]
+    assert len(docs) == 1, f"{kind}/{name} not found once in {base.relative_to(ROOT)}"
+    return docs[0]
+
+
+def overlay_string(
+    env: str, base: Path, kind: str, name: str, pattern: str, overlays: Path = APP_OVERLAYS
+) -> str | None:
+    """The base's value unless a patch the overlay applies to that object sets its own."""
+    value = _find(base_document(base, kind, name), pattern)
+    for patch in patches_for(env, kind, name, overlays):
+        patched = _find(patch, pattern)
+        value = patched if patched is not None else value
+    return value
 
 
 def overlay_value(
-    env: str, base: Path, kind: str, name: str, pattern: str, default: int | None = None
+    env: str,
+    base: Path,
+    kind: str,
+    name: str,
+    pattern: str,
+    default: int | None = None,
+    overlays: Path = APP_OVERLAYS,
 ) -> int:
-    """The base's value unless a patch the overlay applies to that object sets its own."""
-    base_docs = [
-        doc for doc in _documents(base.read_text(encoding="utf-8")) if _is(doc, kind, name)
-    ]
-    assert len(base_docs) == 1, f"{kind}/{name} not found once in {base.relative_to(ROOT)}"
-    value = _find(base_docs[0], pattern)
-    for patch in patches_for(env, kind, name):
-        patched = _find(patch, pattern)
-        value = patched if patched is not None else value
+    """overlay_string as an int, or *default* when neither the base nor a patch sets it."""
+    value = overlay_string(env, base, kind, name, pattern, overlays)
     if value is None:
         assert default is not None, f"{pattern!r} not set for {kind}/{name} in {env}"
-        value = default
-    return value
+        return default
+    return int(value)

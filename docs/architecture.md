@@ -177,6 +177,7 @@ Recorded as Architecture Decision Records in `docs/adr/`:
 - [ADR-019](adr/019-freeze-teams-on-confirmed-matching.md): confirmed matching freezes participant team changes and preferences; the admin edits members and mentors by hand in the TEAMS tab, and every writer of `team_mentors` locks `matching_state` first.
 - [ADR-020](adr/020-main-only-secret-environments.md): the Slack, Docker Hub and bot app secrets live in environments only `main` can use, reviews reach the PR feed and Flux's pushes reach the bump workflow through secretless workflows and `.github/` changes need the code owner's review.
 - [ADR-021](adr/021-monitoring-reads-no-secrets.md): Grafana, kube-state-metrics and the Prometheus operator read no Secret outside `monitoring` (our own Roles, no `secrets` collector, a Flux postRenderer on the operator's ClusterRole), so the tunnel alert guards on a marker ConfigMap instead of the Secret.
+- [ADR-022](adr/022-official-images-own-stateful-manifests.md): Postgres and Redis run official images pinned by tag and digest, from our own Kustomize manifests applied by `deploy-stateful.sh`, with Sentinel's topology kept and a CI job that runs the tier on k3d.
 
 ## External dependencies
 
