@@ -1,7 +1,9 @@
-"""The k8s scripts against a cluster where Flux owns the app (#187), with kubectl and flux stubbed."""
+"""The k8s scripts: apply-config.sh against a cluster where Flux owns the app (#187), with
+kubectl and flux stubbed, and the migrate Job's render and clear on a copy of the overlays (#338)."""
 
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -10,8 +12,12 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).parent.parent
-SCRIPTS = ROOT / "infra" / "k8s" / "scripts"
+K8S = ROOT / "infra" / "k8s"
+SCRIPTS = K8S / "scripts"
 APPLY_CONFIG = SCRIPTS / "apply-config.sh"
+RENDER_JOB = SCRIPTS / "render-migrate-job.sh"
+CLEAR_JOB = SCRIPTS / "clear-migrate-job.sh"
+JOB_LINE = re.compile(r"^\s*- db-migrate-job\.yaml$")
 
 # The managers kustomize-controller strips on every apply, matched as name prefixes.
 FLUX_STRIPPED_PREFIXES = ("kubectl", "before-first-apply", "kustomize-controller")
@@ -190,3 +196,103 @@ def test_every_scripted_restart_sets_the_field_manager():
             ):
                 offenders.append(f"{script.relative_to(ROOT)}:{n}")
     assert offenders == []
+
+
+@pytest.fixture
+def k8s(tmp_path):
+    dest = tmp_path / "k8s"
+    for part in ("overlays", "templates"):
+        shutil.copytree(K8S / part, dest / part)
+    return dest
+
+
+def migrate_job(k8s, action, *args):
+    script = RENDER_JOB if action == "render" else CLEAR_JOB
+    return subprocess.run(["bash", str(script), *args, str(k8s)], capture_output=True, text=True)
+
+
+def tree(path):
+    return {p.relative_to(path).as_posix(): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+
+
+def kustomization(k8s, env):
+    return (k8s / "overlays" / env / "kustomization.yaml").read_text()
+
+
+@needs_bash
+@pytest.mark.parametrize("env", ["staging", "prod"])
+class TestClearMigrateJob:
+    def render(self, k8s, env, run_id="7"):
+        result = migrate_job(k8s, "render", env, run_id, "1700000000-abc1234")
+        assert result.returncode == 0, result.stderr
+
+    def clear(self, k8s, env):
+        result = migrate_job(k8s, "clear", env)
+        assert result.returncode == 0, result.stderr
+        return result
+
+    def test_clearing_removes_the_job_and_only_its_line(self, k8s, env):
+        # Staging already lists the Job on main; rendering keeps that line as it is.
+        self.render(k8s, env)
+        before_tree, before = tree(k8s), kustomization(k8s, env)
+
+        result = self.clear(k8s, env)
+
+        assert "Cleared db-migrate-7 from" in result.stdout
+        after = kustomization(k8s, env)
+        lines = before.splitlines()
+        assert [line for line in lines if JOB_LINE.match(line)] != []
+        assert after.splitlines() == [line for line in lines if not JOB_LINE.match(line)]
+        assert after.count("$imagepolicy") == before.count("$imagepolicy")
+        changed = {f"overlays/{env}/db-migrate-job.yaml", f"overlays/{env}/kustomization.yaml"}
+        after_tree = tree(k8s)
+        assert set(before_tree) - set(after_tree) == {f"overlays/{env}/db-migrate-job.yaml"}
+        assert {k: v for k, v in after_tree.items() if k not in changed} == {
+            k: v for k, v in before_tree.items() if k not in changed
+        }
+
+    def test_staging_keeps_its_image_policy_markers(self, k8s, env):
+        self.render(k8s, env)
+        self.clear(k8s, env)
+        expected = 2 if env == "staging" else 0
+        assert kustomization(k8s, env).count("$imagepolicy") == expected
+
+    def test_render_then_clear_round_trips(self, k8s, env):
+        self.clear(k8s, env)
+        baseline = tree(k8s)
+        self.render(k8s, env, "42")
+        assert tree(k8s) != baseline
+        self.clear(k8s, env)
+        assert tree(k8s) == baseline
+
+    def test_clearing_twice_is_a_no_op(self, k8s, env):
+        self.clear(k8s, env)
+        baseline = tree(k8s)
+        result = self.clear(k8s, env)
+        assert "nothing to clear" in result.stdout
+        assert tree(k8s) == baseline
+
+    def test_a_file_without_its_line_is_cleared(self, k8s, env):
+        self.render(k8s, env)
+        path = k8s / "overlays" / env / "kustomization.yaml"
+        kept = [line for line in path.read_text().splitlines() if not JOB_LINE.match(line)]
+        path.write_text("\n".join(kept) + "\n", newline="\n")
+        self.clear(k8s, env)
+        assert not (k8s / "overlays" / env / "db-migrate-job.yaml").exists()
+        assert "db-migrate-job.yaml" not in kustomization(k8s, env)
+
+    def test_a_line_without_its_file_is_cleared(self, k8s, env):
+        self.render(k8s, env)
+        (k8s / "overlays" / env / "db-migrate-job.yaml").unlink()
+        result = self.clear(k8s, env)
+        assert "Cleared the migration Job from" in result.stdout
+        assert "db-migrate-job.yaml" not in kustomization(k8s, env)
+
+    def test_an_unknown_environment_changes_nothing(self, k8s, env):
+        self.render(k8s, env)
+        baseline = tree(k8s)
+        for bad in ("dev", "", "../prod"):
+            result = migrate_job(k8s, "clear", bad)
+            assert result.returncode != 0
+            assert "environment must be 'staging' or 'prod'" in result.stderr
+        assert tree(k8s) == baseline

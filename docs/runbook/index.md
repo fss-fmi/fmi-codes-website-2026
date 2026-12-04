@@ -15,8 +15,8 @@ infra/k8s/
   scripts/       init-linux, init-windows, install-tools, bootstrap-k3s,
                  deploy-stateful, deploy-app, deploy-ingress, deploy-observability,
                  flux-bootstrap, tailscale-oauth, apply-config, rotate-secret,
-                 rotate-datastore-password, render-migrate-job, test-prometheus-rules,
-                 test-monitoring-rbac, test-stateful
+                 rotate-datastore-password, render-migrate-job, clear-migrate-job,
+                 test-prometheus-rules, test-monitoring-rbac, test-stateful
                  scripts/lib/ shared helpers the scripts source (slack-webhooks, flux-relay,
                  tailscale-client, sops-keys, rollout, stateful)
   base/          environment-agnostic manifests
@@ -509,6 +509,12 @@ backend Service is named `backend` because the frontend image's `nginx.conf` pro
 `/api/` to `http://backend:5001` — the same image works under compose (where
 the `app` service carries a `backend` alias) and k8s with no rebuild.
 
+The overlay is applied as committed, so a manual migration Job still listed in it (a day or two
+after its run, until the **Clear migration Jobs** PR removes it) runs again: another backup on
+the PVC, another Slack post. Applied by `kubectl` rather than Flux, nothing prunes it; delete
+it with `kubectl -n <namespace> delete job db-migrate-<run>`
+([Database migrations](../deployment.md#database-migrations)).
+
 Config split: non-secret env comes from the `fmi-codes-backend-config` ConfigMap via
 `envFrom`; passwords via `secretKeyRef` (`DB_PASSWORD`, `REDIS_PASSWORD` from Phase 2, and
 `SECRET_KEY`/`JWT_SECRET_KEY`/`ADMIN_PASSWORD_HASH`/`MAIL_PASSWORD`/`DISCORD_BUG_WEBHOOK_URL`
@@ -608,7 +614,11 @@ runs inside the cluster, watches the registry and git, and reconciles. Push to `
 `docker-cd.yaml` builds `fssfmi/fmi-codes-{backend,frontend}:<ts>-<sha>` → Flux auto-bumps
 the **staging** overlay → staging redeploys. **Prod** has no ImagePolicy — its tag only moves
 when the `promote-to-prod` workflow opens a PR and a human merges it. That human merge is the
-production gate; a `git revert` of a promote commit is a rollback.
+production gate; a `git revert` of a promote commit is a rollback. The one prod PR that merges
+itself is the daily **Clear migration Jobs** cleanup, which removes a finished migration Job
+from the overlay a day after its run; it touches only `infra/`, so it builds and rolls out
+nothing and Flux only prunes that Job
+([Database migrations](../deployment.md#database-migrations)).
 
 One-time setup is the SSH deploy key (Flux commits tag bumps back, so it needs write access)
 plus `flux-bootstrap.sh` — see [step 6 of the setup guide](#6-optional-enable-gitops-auto-deploy--the-flux-deploy-key).
@@ -1013,8 +1023,9 @@ kubectl -n fmi-codes rollout restart deployment/backend --field-manager=fmi-code
 ## Restore a migration backup
 
 The manual **Migrate database** Job writes `pg_dump` files to the `db-migration-backups` PVC
-in the target namespace (last 5 kept, named `<namespace>-<UTC time>-run<N>.sql.gz`). To
-list them and restore one, mount the PVC in a throwaway pod:
+in the target namespace (last 5 kept, named `<namespace>-<UTC time>-run<N>.sql.gz`). The
+backups stay after the daily cleanup removes the Job, its pod and its logs, a day or two
+after the run. To list them and restore one, mount the PVC in a throwaway pod:
 
 ```bash
 NS=fmi-codes   # or fmi-codes-staging

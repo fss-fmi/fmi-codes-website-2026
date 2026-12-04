@@ -10,7 +10,7 @@ The platform is run by a student council with no cloud budget and must be live a
 
 - One self-hosted single-node **k3s** server runs both environments, isolated by namespace (`fmi-codes`, `fmi-codes-staging`) with separate ingress controllers, databases and SOPS age keys. Both are built from one `infra/k8s/base/` through Kustomize overlays. They differ in namespace, hostname, DB host and the way in (a Cloudflare Tunnel for prod, the tailnet for staging), and on purpose in capacity and the rate-limit multiplier; everything else is identical so staging mirrors prod.
 - Postgres and Redis Sentinel run inside the cluster, applied by `deploy-stateful.sh` and not by Flux: first from the Bitnami Helm charts, now from official images and our own manifests ([ADR-022](022-official-images-own-stateful-manifests.md)). App secrets are SOPS-encrypted in git; DB and Redis passwords are generated in-cluster.
-- Deployment is **pull-based**: Flux runs in the cluster, watches Docker Hub and git, and auto-bumps only the staging overlay. Production moves only when the `promote-to-prod` workflow opens a PR and a human merges it.
+- Deployment is **pull-based**: Flux runs in the cluster, watches Docker Hub and git, and auto-bumps only the staging overlay. Production moves only when the `promote-to-prod` workflow opens a PR and a human merges it. The one prod PR that merges itself is the daily cleanup of a finished migration Job ([ADR-007](007-recorded-migrations-runner.md)), which changes no image and only prunes that Job.
 - `bootstrap.sh` takes a bare Debian/Ubuntu box to a running cluster in resumable phases.
 
 ## Consequences

@@ -19,6 +19,7 @@ on:
       - Docs
       - Open PR for Flux image bump
       - Migrate database
+      - Clear migration Jobs
       - Promote to production
       - Stateful tier
     types: [completed]

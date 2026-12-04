@@ -294,3 +294,22 @@ jobs:
           # The staging overlay's Flux image-policy markers must survive the render.
           grep -c '\$imagepolicy' "$tmp/k8s/overlays/staging/kustomization.yaml" | grep -qx 2 \
             || { echo "render-migrate-job.sh dropped the staging \$imagepolicy markers" >&2; exit 1; }
+
+      - name: Clear the db-migrate Job from each overlay
+        run: |
+          tmp=$(mktemp -d)
+          cp -r infra/k8s "$tmp/"
+          for env in staging prod; do
+            # Render one first, so the check below has a Job it must stop finding.
+            bash infra/k8s/scripts/render-migrate-job.sh "$env" 1 1700000000-abc1234 "$tmp/k8s"
+            grep -q '^kind: Job$' <<< "$(kubectl kustomize "$tmp/k8s/overlays/$env")" \
+              || { echo "no Job rendered in $env before clearing" >&2; exit 1; }
+            bash infra/k8s/scripts/clear-migrate-job.sh "$env" "$tmp/k8s"
+            out=$(kubectl kustomize "$tmp/k8s/overlays/$env")
+            grep -q '^kind: Deployment$' <<< "$out" \
+              || { echo "the cleared $env overlay rendered no Deployment" >&2; exit 1; }
+            if grep -q '^kind: Job$' <<< "$out"; then
+              echo "a Job is still rendered in $env after clear-migrate-job.sh" >&2
+              exit 1
+            fi
+          done

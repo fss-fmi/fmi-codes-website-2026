@@ -1,0 +1,254 @@
+name: Clear migration Jobs
+
+# A Job rendered by Migrate database stays in its overlay after it ran, so Flux
+# keeps the finished Job and a bootstrap or deploy script replays it. Once the
+# Job's file has been on main for min_age_hours (24 on the daily run), this opens a
+# PR per environment that removes it, and the PR merges itself once the required
+# checks pass, prod's included: it touches only infra/, so it builds and rolls out
+# nothing, and Flux only prunes the finished Job and its pod.
+#
+# Pushes and opens the PR as the fmi-codes-bot GitHub App, as Migrate database
+# does. The bot app key is in the bot-app environment, which only main can use.
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+    inputs:
+      min_age_hours:
+        description: 'Clear a Job only once its file has been on main this many hours (1 or more)'
+        type: number
+        default: 24
+
+# Its own group, not migrate-<env>: GitHub cancels a pending run in a shared group,
+# so a scheduled cleanup could cancel a queued Migrate database run.
+concurrency:
+  group: clear-migrate-job
+  cancel-in-progress: false
+
+jobs:
+  clear:
+    runs-on: ubuntu-latest
+    environment:
+      name: bot-app
+      deployment: false
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [staging, prod]
+
+    steps:
+      - name: Get a fmi-codes-bot token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BOT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+
+      - name: Resolve the bot's git identity
+        id: bot
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          user_id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)
+          echo "name=${APP_SLUG}[bot]" >> "$GITHUB_OUTPUT"
+          echo "email=${user_id}+${APP_SLUG}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          # Full history: in a shallow clone every file's last commit is HEAD, which
+          # Flux's image bumps keep fresh, so no Job would ever look old enough.
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Decide whether to clear
+        id: decide
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          ENVIRONMENT: ${{ matrix.environment }}
+          # The event's inputs are strings, so a dispatched 0 is refused below
+          # instead of falling back to 24 as a falsy number would.
+          MIN_AGE_HOURS: ${{ github.event.inputs.min_age_hours || '24' }}
+        run: |
+          set -euo pipefail
+          # A migration runs for at most 15 minutes after Flux applies it, so a
+          # threshold under an hour could prune one that is still running.
+          case "$MIN_AGE_HOURS" in
+            ''|*[!0-9]*) echo "::error::min_age_hours must be a whole number of hours, got '$MIN_AGE_HOURS'"; exit 1 ;;
+          esac
+          min_age=$((10#$MIN_AGE_HOURS))
+          if [ "$min_age" -lt 1 ]; then
+            echo "::error::min_age_hours must be at least 1, got $min_age"
+            exit 1
+          fi
+
+          overlay="infra/k8s/overlays/$ENVIRONMENT"
+          file="$overlay/db-migrate-job.yaml"
+
+          # --head matches the branch name alone, so a fork's branch of the same
+          # name would match too.
+          own_pr() {
+            gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$1" --state open \
+              --json url,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].url // ""'
+          }
+
+          # A cleanup PR left from an earlier run is stale or conflicted by now.
+          skip() {
+            echo "::notice::$ENVIRONMENT: $1"
+            stale=$(own_pr "clear-migrate-$ENVIRONMENT")
+            if [ -n "$stale" ]; then
+              gh pr close "$stale" --repo "$GITHUB_REPOSITORY" --delete-branch \
+                --comment "Closed by Clear migration Jobs: $1"
+            fi
+            echo "clear=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          listed=false
+          if grep -q 'db-migrate-job.yaml' "$overlay/kustomization.yaml"; then listed=true; fi
+          if [ ! -e "$file" ] && [ "$listed" = false ]; then
+            skip "no migration Job in the overlay"
+          fi
+
+          migrate_pr=$(own_pr "migrate-$ENVIRONMENT")
+          if [ -n "$migrate_pr" ]; then
+            skip "migration PR $migrate_pr is open and replaces the Job"
+          fi
+
+          job=""
+          landed=""
+          # Without the file the resource line breaks the overlay's build, so no Job
+          # can be running and there is no age to wait out.
+          if [ -e "$file" ]; then
+            job=$(sed -n 's/^  name: \(db-migrate-[0-9][0-9]*\)$/\1/p' "$file" | head -n 1)
+            ts=$(git log -1 --format=%ct -- "$file")
+            if [ -z "$ts" ]; then
+              echo "::error::No commit on main touches $file"
+              exit 1
+            fi
+            age=$(( $(date +%s) - ts ))
+            if [ "$age" -lt $(( min_age * 3600 )) ]; then
+              skip "${job:-the Job} has been on main for $(( age / 3600 )) h, under $min_age h"
+            fi
+            landed=$(date -u -d "@$ts" '+%Y-%m-%d %H:%M UTC')
+          fi
+
+          {
+            echo "clear=true"
+            echo "job=$job"
+            echo "landed=$landed"
+            echo "min_age=$min_age"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Clear the Job
+        if: steps.decide.outputs.clear == 'true'
+        shell: bash
+        env:
+          ENVIRONMENT: ${{ matrix.environment }}
+        run: |
+          set -euo pipefail
+          bash infra/k8s/scripts/clear-migrate-job.sh "$ENVIRONMENT"
+
+          # Nothing reviews a prod cleanup PR before it merges and flux-validate isn't
+          # a required check, so this is the guard: only the Job file and its one
+          # resource line may change, and the overlay must still build.
+          overlay="infra/k8s/overlays/$ENVIRONMENT"
+          kustomization="$overlay/kustomization.yaml"
+          changes=$(git status --porcelain --untracked-files=all -- "$overlay")
+          if [ -z "$changes" ]; then
+            echo "::error::Clearing changed nothing in $overlay"
+            exit 1
+          fi
+          while IFS= read -r line; do
+            case "$line" in
+              " D $overlay/db-migrate-job.yaml") ;;
+              " M $kustomization")
+                read -r added removed _ <<< "$(git diff --numstat -- "$kustomization")"
+                removed_line=$(git diff -U0 -- "$kustomization" | sed -n '/^---/d; s/^-//p')
+                if [ "$added" != 0 ] || [ "$removed" != 1 ] \
+                  || ! grep -Eqx '[[:space:]]*- db-migrate-job\.yaml' <<< "$removed_line"; then
+                  echo "::error::$kustomization changed beyond its db-migrate-job.yaml line"
+                  git diff -- "$kustomization"
+                  exit 1
+                fi
+                ;;
+              *)
+                echo "::error::Unexpected change in $overlay: $line"
+                exit 1
+                ;;
+            esac
+          done <<< "$changes"
+
+          # Not a bare db-migrate: the backups PVC is labelled fmi-codes-db-migrate.
+          out=$(kubectl kustomize "$overlay")
+          if ! grep -q '^kind: Deployment$' <<< "$out"; then
+            echo "::error::$overlay rendered no Deployment"
+            exit 1
+          fi
+          if grep -Eq '^kind: Job$|^  name: db-migrate-[0-9]+$' <<< "$out"; then
+            echo "::error::$overlay still renders the migration Job"
+            exit 1
+          fi
+
+      - name: Open the cleanup PR
+        if: steps.decide.outputs.clear == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BOT_NAME: ${{ steps.bot.outputs.name }}
+          BOT_EMAIL: ${{ steps.bot.outputs.email }}
+          ENVIRONMENT: ${{ matrix.environment }}
+          JOB: ${{ steps.decide.outputs.job }}
+          LANDED: ${{ steps.decide.outputs.landed }}
+          MIN_AGE: ${{ steps.decide.outputs.min_age }}
+        run: |
+          set -euo pipefail
+          branch="clear-migrate-$ENVIRONMENT"
+          git config user.name "$BOT_NAME"
+          git config user.email "$BOT_EMAIL"
+          git checkout -B "$branch"
+          git add -A "infra/k8s/overlays/$ENVIRONMENT"
+
+          if [ -n "$JOB" ]; then
+            title="db: clear migrate Job $JOB from $ENVIRONMENT"
+            what="Removes migration Job \`$JOB\` from the **$ENVIRONMENT** overlay. Its file landed on main at $LANDED, at least $MIN_AGE h ago."
+            unrun="If Slack never posted a result for \`$JOB\`, it never ran (for example the app Kustomization was suspended): run Migrate database again."
+          else
+            title="db: clear the migrate Job entry from $ENVIRONMENT"
+            what="Removes the \`db-migrate-job.yaml\` entry the **$ENVIRONMENT** overlay lists without its file, which breaks the overlay's build."
+            unrun="If Slack never posted a result for the last migration, it never ran: run Migrate database again."
+          fi
+          git commit -m "$title"
+          git push --force-with-lease origin "$branch"
+
+          body=$(cat <<EOF
+          $what
+
+          Merging lets Flux prune the finished Job and its pod. The \`pg_dump\` backups on the \`db-migration-backups\` PVC and the result Slack posted stay. The PR touches only \`infra/\`, so it builds and rolls out nothing, and it merges itself once the required checks pass, prod's included.
+
+          $unrun
+
+          Opened by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID.
+          EOF
+          )
+
+          url=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --state open \
+            --json url,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].url // ""')
+          if [ -z "$url" ]; then
+            url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+              --title "$title" --body "$body")
+          else
+            gh pr edit "$url" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            echo "Updated the existing cleanup PR $url."
+          fi
+
+          if ! gh pr merge "$url" --repo "$GITHUB_REPOSITORY" --auto --squash; then
+            echo "::error::Could not enable auto-merge on $url, so the $ENVIRONMENT cleanup will not merge by itself. Check that 'Allow auto-merge' is on in the repo settings and that fmi-codes-bot has Contents and Pull requests write access."
+            exit 1
+          fi

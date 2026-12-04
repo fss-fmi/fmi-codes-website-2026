@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Render the db-migrate Job into an overlay and register it as a resource.
 # Used by .github/workflows/migrate-database.yaml and by CI to validate the result.
+# clear-migrate-job.sh removes it again a day later.
 #
 # Usage: render-migrate-job.sh <staging|prod> <run-id> <backend-image-tag> [k8s-dir]
 

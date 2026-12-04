@@ -18,4 +18,4 @@
 
 - **Easier**: no hand-applied migrations; a database can say what it has run; staging no longer breaks between a push and a manual migration; a prod migration gets a backup and the same PR gate as a promote.
 - **Harder**: every migration must be idempotent and transaction-free, and is still written twice (in `schema.sql` and as a migration). There are no down-migrations; undoing one means a new forward migration or restoring a dump. Backups sit on the same node as the database.
-- **Technical debt**: backups are not off-site. A failed Job leaves the app Flux Kustomization not ready until the next migration run replaces it.
+- **Technical debt**: backups are not off-site. A Job stays in its overlay one to two days, until the daily **Clear migration Jobs** PR removes it (it merges itself, prod's included, and Flux prunes the Job), so a failed Job keeps the app Flux Kustomization not ready until then, or until a hand-dispatched cleanup with a lower `min_age_hours`. Inside that window a fresh bootstrap or a hand-deleted Job replays it, which takes another backup and posts again; after it the Job no longer survives a bootstrap.
