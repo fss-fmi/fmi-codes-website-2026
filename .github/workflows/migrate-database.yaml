@@ -143,6 +143,21 @@ jobs:
             echo "Updated existing migration PR #$existing on branch $branch."
           fi
 
+          # A Clear migration Jobs PR deletes the Job this run replaces, so whichever
+          # merged first would leave the other conflicted.
+          cleanup=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "clear-migrate-$ENVIRONMENT" --state open \
+            --json url,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].url // ""')
+          if [ -n "$cleanup" ] && ! gh pr close "$cleanup" --repo "$GITHUB_REPOSITORY" --delete-branch \
+            --comment "Closed by Migrate database: this run replaces the Job."; then
+            echo "::warning::Could not close cleanup PR $cleanup."
+          fi
+          # A cleanup that merged after this run's checkout already conflicts with this PR.
+          git fetch -q origin main
+          if ! git diff --quiet HEAD~1 FETCH_HEAD -- "infra/k8s/overlays/$ENVIRONMENT/db-migrate-job.yaml"; then
+            echo "::error::db-migrate-job.yaml changed on main during this run (a Clear migration Jobs PR merged), so $branch conflicts with main. Run Migrate database again."
+            exit 1
+          fi
+
           if [ "$ENVIRONMENT" = "staging" ]; then
             if ! gh pr merge "$branch" --repo "$GITHUB_REPOSITORY" --auto --squash; then
               echo "::error::Could not enable auto-merge on the $branch PR, so this staging migration will not merge by itself. Check that 'Allow auto-merge' is on in the repo settings and that fmi-codes-bot has Contents and Pull requests write access."

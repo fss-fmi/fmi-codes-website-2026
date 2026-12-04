@@ -23,8 +23,9 @@ job_file="$overlay/db-migrate-job.yaml"
 kustomization="$overlay/kustomization.yaml"
 [ -f "$kustomization" ] || die "$kustomization not found"
 
+line_re='^[[:space:]]*- db-migrate-job\.yaml[[:space:]]*(#.*)?$'
 listed=false
-grep -q 'db-migrate-job.yaml' "$kustomization" && listed=true
+grep -Eq "$line_re" "$kustomization" && listed=true
 
 if [ ! -e "$job_file" ] && [ "$listed" = false ]; then
   echo "No migration Job in $overlay; nothing to clear."
@@ -40,8 +41,8 @@ fi
 # Not `kustomize edit remove resource`: it rewrites the file and drops the staging
 # overlay's `# {"$imagepolicy": ...}` markers. Matches both overlays' indents.
 if [ "$listed" = true ]; then
-  sed -i -E '/^[[:space:]]*- db-migrate-job\.yaml$/d' "$kustomization"
-  if grep -q 'db-migrate-job.yaml' "$kustomization"; then
+  sed -i -E "/$line_re/d" "$kustomization"
+  if grep -Eq "$line_re" "$kustomization"; then
     die "could not remove db-migrate-job.yaml from $kustomization resources"
   fi
 fi

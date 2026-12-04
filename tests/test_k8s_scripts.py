@@ -17,7 +17,7 @@ SCRIPTS = K8S / "scripts"
 APPLY_CONFIG = SCRIPTS / "apply-config.sh"
 RENDER_JOB = SCRIPTS / "render-migrate-job.sh"
 CLEAR_JOB = SCRIPTS / "clear-migrate-job.sh"
-JOB_LINE = re.compile(r"^\s*- db-migrate-job\.yaml$")
+JOB_LINE = re.compile(r"^\s*- db-migrate-job\.yaml\s*(#.*)?$")
 
 # The managers kustomize-controller strips on every apply, matched as name prefixes.
 FLUX_STRIPPED_PREFIXES = ("kubectl", "before-first-apply", "kustomize-controller")
@@ -287,6 +287,34 @@ class TestClearMigrateJob:
         result = self.clear(k8s, env)
         assert "Cleared the migration Job from" in result.stdout
         assert "db-migrate-job.yaml" not in kustomization(k8s, env)
+
+    def test_a_comment_naming_the_file_is_not_its_line(self, k8s, env):
+        self.clear(k8s, env)
+        path = k8s / "overlays" / env / "kustomization.yaml"
+        comment = "# db-migrate-job.yaml is added by render-migrate-job.sh"
+        path.write_text(f"{comment}\n{path.read_text()}", newline="\n")
+
+        self.render(k8s, env)
+        assert any(JOB_LINE.match(line) for line in kustomization(k8s, env).splitlines())
+
+        self.clear(k8s, env)
+        lines = kustomization(k8s, env).splitlines()
+        assert lines[0] == comment
+        assert not any(JOB_LINE.match(line) for line in lines)
+        assert not (k8s / "overlays" / env / "db-migrate-job.yaml").exists()
+
+    def test_a_resource_line_with_a_comment_counts_as_listed(self, k8s, env):
+        self.render(k8s, env)
+        path = k8s / "overlays" / env / "kustomization.yaml"
+        text = re.sub(r"(- db-migrate-job\.yaml)$", r"\1  # rendered", path.read_text(), flags=re.M)
+        path.write_text(text, newline="\n")
+
+        self.render(k8s, env, "8")
+        assert kustomization(k8s, env).count("db-migrate-job.yaml") == 1
+
+        self.clear(k8s, env)
+        assert "db-migrate-job.yaml" not in kustomization(k8s, env)
+        assert not (k8s / "overlays" / env / "db-migrate-job.yaml").exists()
 
     def test_an_unknown_environment_changes_nothing(self, k8s, env):
         self.render(k8s, env)

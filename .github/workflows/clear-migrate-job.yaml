@@ -111,7 +111,7 @@ jobs:
           }
 
           listed=false
-          if grep -q 'db-migrate-job.yaml' "$overlay/kustomization.yaml"; then listed=true; fi
+          if grep -Eq '^[[:space:]]*- db-migrate-job\.yaml[[:space:]]*(#.*)?$' "$overlay/kustomization.yaml"; then listed=true; fi
           if [ ! -e "$file" ] && [ "$listed" = false ]; then
             skip "no migration Job in the overlay"
           fi
@@ -127,13 +127,35 @@ jobs:
           # can be running and there is no age to wait out.
           if [ -e "$file" ]; then
             job=$(sed -n 's/^  name: \(db-migrate-[0-9][0-9]*\)$/\1/p' "$file" | head -n 1)
-            ts=$(git log -1 --format=%ct -- "$file")
+            # --first-parent: past a merge commit, plain git log returns the branch's
+            # commit, dated when the PR was cut, not when the Job landed on main.
+            ts=$(git log -1 --first-parent --format=%ct -- "$file")
             if [ -z "$ts" ]; then
               echo "::error::No commit on main touches $file"
               exit 1
             fi
             age=$(( $(date +%s) - ts ))
             if [ "$age" -lt $(( min_age * 3600 )) ]; then
+              # A cleanup dispatched with a lower min_age_hours that deletes this very
+              # file stays open; one cut from an earlier Job is closed. merge-base, not
+              # ~1, so a branch updated from main still counts.
+              cleanup="origin/clear-migrate-$ENVIRONMENT"
+              cut_from=""
+              if base=$(git merge-base HEAD "$cleanup" 2>/dev/null) \
+                && ! git cat-file -e "$cleanup:$file" 2>/dev/null; then
+                cut_from=$(git rev-parse -q --verify "$base:$file" || true)
+              fi
+              pending=$(own_pr "clear-migrate-$ENVIRONMENT")
+              if [ -n "$cut_from" ] && [ "$cut_from" = "$(git rev-parse "HEAD:$file")" ] && [ -n "$pending" ]; then
+                if [ "$(gh pr view "$pending" --repo "$GITHUB_REPOSITORY" --json autoMergeRequest --jq '.autoMergeRequest != null')" != true ] \
+                  && ! gh pr merge "$pending" --repo "$GITHUB_REPOSITORY" --auto --squash; then
+                  echo "::error::Could not enable auto-merge on $pending, so the $ENVIRONMENT cleanup will not merge by itself."
+                  exit 1
+                fi
+                echo "::notice::$ENVIRONMENT: ${job:-the Job} is under $min_age h old, and open cleanup PR $pending already removes it"
+                echo "clear=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
               skip "${job:-the Job} has been on main for $(( age / 3600 )) h, under $min_age h"
             fi
             landed=$(date -u -d "@$ts" '+%Y-%m-%d %H:%M UTC')
@@ -141,6 +163,7 @@ jobs:
 
           {
             echo "clear=true"
+            if [ -e "$file" ]; then echo "file_present=true"; else echo "file_present=false"; fi
             echo "job=$job"
             echo "landed=$landed"
             echo "min_age=$min_age"
@@ -172,7 +195,7 @@ jobs:
                 read -r added removed _ <<< "$(git diff --numstat -- "$kustomization")"
                 removed_line=$(git diff -U0 -- "$kustomization" | sed -n '/^---/d; s/^-//p')
                 if [ "$added" != 0 ] || [ "$removed" != 1 ] \
-                  || ! grep -Eqx '[[:space:]]*- db-migrate-job\.yaml' <<< "$removed_line"; then
+                  || ! grep -Eq '^[[:space:]]*- db-migrate-job\.yaml[[:space:]]*(#.*)?$' <<< "$removed_line"; then
                   echo "::error::$kustomization changed beyond its db-migrate-job.yaml line"
                   git diff -- "$kustomization"
                   exit 1
@@ -204,6 +227,7 @@ jobs:
           BOT_NAME: ${{ steps.bot.outputs.name }}
           BOT_EMAIL: ${{ steps.bot.outputs.email }}
           ENVIRONMENT: ${{ matrix.environment }}
+          FILE_PRESENT: ${{ steps.decide.outputs.file_present }}
           JOB: ${{ steps.decide.outputs.job }}
           LANDED: ${{ steps.decide.outputs.landed }}
           MIN_AGE: ${{ steps.decide.outputs.min_age }}
@@ -215,10 +239,16 @@ jobs:
           git checkout -B "$branch"
           git add -A "infra/k8s/overlays/$ENVIRONMENT"
 
-          if [ -n "$JOB" ]; then
-            title="db: clear migrate Job $JOB from $ENVIRONMENT"
-            what="Removes migration Job \`$JOB\` from the **$ENVIRONMENT** overlay. Its file landed on main at $LANDED, at least $MIN_AGE h ago."
-            unrun="If Slack never posted a result for \`$JOB\`, it never ran (for example the app Kustomization was suspended): run Migrate database again."
+          if [ "$FILE_PRESENT" = true ]; then
+            if [ -n "$JOB" ]; then
+              title="db: clear migrate Job $JOB from $ENVIRONMENT"
+              job="migration Job \`$JOB\`"
+            else
+              title="db: clear the migrate Job from $ENVIRONMENT"
+              job="the migration Job"
+            fi
+            what="Removes $job from the **$ENVIRONMENT** overlay. Its file landed on main at $LANDED, at least $MIN_AGE h ago."
+            unrun="If Slack never posted a result for $job, it never ran or was cut short (for example the app Kustomization was suspended until just before this merged): run Migrate database again."
           else
             title="db: clear the migrate Job entry from $ENVIRONMENT"
             what="Removes the \`db-migrate-job.yaml\` entry the **$ENVIRONMENT** overlay lists without its file, which breaks the overlay's build."
@@ -246,6 +276,17 @@ jobs:
           else
             gh pr edit "$url" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
             echo "Updated the existing cleanup PR $url."
+          fi
+
+          # Migrate database closes this PR once its own PR is open; this covers a
+          # migration PR opened before this one, which this PR would leave conflicted.
+          migrate_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "migrate-$ENVIRONMENT" --state open \
+            --json url,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].url // ""')
+          if [ -n "$migrate_pr" ]; then
+            gh pr close "$url" --repo "$GITHUB_REPOSITORY" --delete-branch \
+              --comment "Closed by Clear migration Jobs: migration PR $migrate_pr is open and replaces the Job"
+            echo "::notice::$ENVIRONMENT: migration PR $migrate_pr opened meanwhile, so the cleanup PR is closed"
+            exit 0
           fi
 
           if ! gh pr merge "$url" --repo "$GITHUB_REPOSITORY" --auto --squash; then

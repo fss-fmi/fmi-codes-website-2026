@@ -1,5 +1,6 @@
 # Rendered by scripts/render-migrate-job.sh into overlays/<env>/db-migrate-job.yaml.
-# Not referenced by any kustomization, so Flux never applies this file itself.
+# The template is in no kustomization; render-migrate-job.sh lists the rendered copy
+# in the overlay's resources, so Flux applies it, and clear-migrate-job.sh removes it.
 #
 # The image is written as docker.io/fssfmi/fmi-codes-backend on purpose: the
 # overlay's `images:` transformer matches fssfmi/fmi-codes-backend and would
