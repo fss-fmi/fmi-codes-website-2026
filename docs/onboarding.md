@@ -21,7 +21,7 @@ cd fmi-codes-website-2026
 # Python: the venv lives at the repo root (.lintstagedrc.js and pyrightconfig.json look for ./.venv)
 python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install -r backend/requirements.txt
+pip install -r backend/requirements-dev.txt   # requirements.txt (what the image installs) plus ruff and pytest
 
 # Root Node deps install Husky + lint-staged (the pre-commit hook)
 npm install
@@ -126,7 +126,7 @@ The integration tests need an existing `fmi_hackathon_2026_test` database at `po
 
 The Husky pre-commit hook runs lint-staged: Prettier on html/js/json/css/md, ESLint + Prettier on frontend TS, `ruff check --fix` + `ruff format` on Python.
 
-Ruff is pinned to one exact version in `backend/requirements.txt` and CI installs that same version, because the formatter's style changes between releases. To upgrade, bump the pin, run `ruff format .` and commit the result in the same PR.
+Ruff is pinned to one exact version in `backend/requirements-dev.txt` and CI installs that same version, because the formatter's style changes between releases. To upgrade, bump the pin, run `ruff format .` and commit the result in the same PR.
 
 ## Project structure
 
