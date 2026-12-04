@@ -16,7 +16,7 @@ patches:
 images:
   - name: fssfmi/fmi-codes-backend
     newName: fssfmi/fmi-codes-backend
-    newTag: 1796393547-22d4b5e # {"$imagepolicy": "flux-system:fmi-codes-backend-staging:tag"}
+    newTag: 1796394027-0d285e8 # {"$imagepolicy": "flux-system:fmi-codes-backend-staging:tag"}
   - name: fssfmi/fmi-codes-frontend
     newName: fssfmi/fmi-codes-frontend
-    newTag: 1796393547-22d4b5e # {"$imagepolicy": "flux-system:fmi-codes-frontend-staging:tag"}
+    newTag: 1796394027-0d285e8 # {"$imagepolicy": "flux-system:fmi-codes-frontend-staging:tag"}
