@@ -16,8 +16,11 @@ from app.database import execute_query, get_db_cursor
 from app.routes import auth_bp
 from app.services import feature_flag_service
 from app.services.auth_service import generate_token, hash_password, verify_password
-from app.services.redis_client import redis_del
-from app.utils.auth_decorators import participant_required, token_required
+from app.utils.auth_decorators import (
+    cache_revocation_epoch,
+    participant_required,
+    token_required,
+)
 from app.utils.rate_limits import (
     LOGIN_ACCOUNT_LIMIT,
     address_key,
@@ -531,15 +534,17 @@ def change_password():
     # clock — the SAME source as the JWT `iat` — so token_required's comparison is
     # immune to app/DB clock skew (a NOW() DB clock could disagree by seconds).
     # The per-jti blocklist below still covers the caller's current token.
+    epoch = datetime.now(UTC)
     execute_query(
         current_app,
         _hash_update_query,
-        (new_hash, datetime.now(UTC), user["user_id"]),
+        (new_hash, epoch, user["user_id"]),
     )
 
-    # R-25: Drop the cached epoch so the bumped tokens_valid_from takes effect on
-    # the very next request rather than after the cache TTL lapses.
-    redis_del(f"cache:epoch:{user['role']}:{user['user_id']}")
+    # R-25: Store the committed epoch in the cache (not a delete) so it takes effect
+    # on the very next request, and a request that read the old value before the
+    # commit can't put it back: readers only fill an empty key (SET NX).
+    cache_revocation_epoch(user["role"], user["user_id"], epoch)
 
     # H1: Revoke the current token so it can't be replayed after a password change
     jti = g.current_user.get("jti")
@@ -716,9 +721,10 @@ def confirm_password_reset():
             (token_row["id"],),
         )
 
-    # R-25: Drop the cached epoch so the bumped tokens_valid_from takes effect on
-    # the very next request rather than after the cache TTL lapses.
-    redis_del(f"cache:epoch:{role}:{user_id}")
+    # R-25: Store the committed epoch in the cache (not a delete), after the commit,
+    # so it takes effect on the very next request and a request that read the old
+    # value before the commit can't put it back: readers only fill an empty key.
+    cache_revocation_epoch(role, user_id, epoch)
 
     logger.info("Password reset confirmed for user_id=%s role=%s", user_id, role)
     return jsonify(

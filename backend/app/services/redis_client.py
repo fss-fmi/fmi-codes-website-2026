@@ -337,8 +337,16 @@ def redis_get(key: str, default=None):
     return value if value is not None else default
 
 
-def redis_set(key: str, value: str, ttl: int | None = None) -> bool:
-    """Fail-open SET (with optional TTL in seconds). Returns True on success."""
+def redis_set(key: str, value: str, ttl: int | None = None, *, nx: bool = False) -> bool:
+    """Fail-open SET (with optional TTL in seconds). Returns True on success.
+
+    With *nx* the key is written only if it does not exist yet, and True means it was
+    written. *nx* needs a positive *ttl*: a key that is never overwritten must expire.
+    """
+    if nx:
+        if ttl is None or ttl <= 0:
+            raise ValueError("redis_set with nx=True needs a positive ttl")
+        return _run("SET", key, lambda c: bool(c.set(key, value, ex=ttl, nx=True)), False)
 
     def command(client):
         if ttl is not None and ttl > 0:

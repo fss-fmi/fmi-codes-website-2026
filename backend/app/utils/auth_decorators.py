@@ -12,6 +12,8 @@ from app.services.redis_client import jittered_ttl, redis_get, redis_set
 
 logger = logging.getLogger(__name__)
 
+_EPOCH_TTL = (45, 15)
+
 
 def extract_token():
     """Return the raw JWT string from the request, or None.
@@ -123,12 +125,15 @@ def _token_predates_revocation_epoch(payload):
         return False
 
     user_id = payload["user_id"]
-    cache_key = f"cache:epoch:{role}:{user_id}"
+    cache_key = _epoch_cache_key(role, user_id)
 
     # Three-state cache so a user with NO epoch (NULL) doesn't re-hit the DB on
     # every request: "none" sentinel = no epoch set, an ISO string = the epoch,
     # a miss (None) = fall through to the DB. redis_get is fail-open, so a Redis
     # outage yields None → same DB-read behavior as before caching existed.
+    # A miss fills the cache only with SET NX: a password change or reset that
+    # commits between this read and the fill has already stored its new epoch
+    # (cache_revocation_epoch), and the value read here must not replace it.
     cached = redis_get(cache_key)
     if cached == "none":
         return False
@@ -153,16 +158,14 @@ def _token_predates_revocation_epoch(payload):
         fetch_one=True,
     )
     if not row or row["tokens_valid_from"] is None:
-        redis_set(cache_key, "none", ttl=jittered_ttl(45, 15))
+        redis_set(cache_key, "none", ttl=jittered_ttl(*_EPOCH_TTL), nx=True)
         return False
 
-    valid_from = row["tokens_valid_from"]
-    if valid_from.tzinfo is None:
-        valid_from = valid_from.replace(tzinfo=UTC)
+    valid_from = _as_utc(row["tokens_valid_from"])
 
     # Cache the tz-aware epoch as an ISO string (carries +00:00) so a subsequent
     # hit reconstructs the same instant before calling .timestamp().
-    redis_set(cache_key, valid_from.isoformat(), ttl=jittered_ttl(45, 15))
+    redis_set(cache_key, valid_from.isoformat(), ttl=jittered_ttl(*_EPOCH_TTL), nx=True)
 
     # JWT `iat` is whole-second (RFC 7518), while tokens_valid_from carries
     # sub-second precision. Compare at second granularity so the fresh token the
@@ -170,6 +173,29 @@ def _token_predates_revocation_epoch(payload):
     # revoked, while any session from a prior second is. Strict `<` on the
     # truncated epoch second gives exactly that.
     return int(iat) < int(valid_from.timestamp())
+
+
+def cache_revocation_epoch(role, user_id, epoch):
+    """Store a just-committed tokens_valid_from in the epoch cache.
+
+    Called by the password change and reset after their UPDATE commits. A plain SET,
+    not a delete: a request that read the old value before the commit fills the cache
+    only with SET NX, so it can't replace this one. Fail-open: if Redis is down, the
+    reader finds no key and reads Postgres.
+    """
+    redis_set(
+        _epoch_cache_key(role, user_id),
+        _as_utc(epoch).isoformat(),
+        ttl=jittered_ttl(*_EPOCH_TTL),
+    )
+
+
+def _epoch_cache_key(role, user_id):
+    return f"cache:epoch:{role}:{user_id}"
+
+
+def _as_utc(moment):
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
 
 
 def participant_required(f):

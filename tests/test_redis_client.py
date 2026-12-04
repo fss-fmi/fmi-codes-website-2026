@@ -9,17 +9,24 @@ a local socket that refuses or never answers, the way a dead or stalled Redis do
 """
 
 import logging
+import os
 import socket
 import threading
 import time
+import uuid
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from app.services import redis_client
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
+
+import redis
+
+# Read at import, after conftest has given this xdist worker its own Redis DB.
+LIVE_REDIS_URL = os.environ.get("REDIS_URL")
 
 _REDIS_ENV_VARS = (
     "REDIS_URL",
@@ -229,6 +236,52 @@ def test_redis_set_swallows_client_errors(clear_redis_env):
     fake_client.setex.side_effect = OSError("boom")
     with patch("redis.from_url", return_value=fake_client):
         assert redis_client.redis_set("k", "v", ttl=10) is False
+
+
+def test_redis_set_nx_writes_only_a_missing_key(clear_redis_env):
+    clear_redis_env.setenv("REDIS_URL", "redis://localhost:6379/0")
+    fake_client = MagicMock()
+    fake_client.set.return_value = True
+    with patch("redis.from_url", return_value=fake_client):
+        assert redis_client.redis_set("k", "v", ttl=10, nx=True) is True
+        fake_client.set.return_value = None
+        assert redis_client.redis_set("k", "w", ttl=10, nx=True) is False
+    assert fake_client.set.call_args_list == [
+        call("k", "v", ex=10, nx=True),
+        call("k", "w", ex=10, nx=True),
+    ]
+    fake_client.setex.assert_not_called()
+
+
+def test_redis_set_nx_swallows_client_errors(clear_redis_env):
+    clear_redis_env.setenv("REDIS_URL", "redis://localhost:6379/0")
+    fake_client = MagicMock()
+    fake_client.set.side_effect = OSError("boom")
+    with patch("redis.from_url", return_value=fake_client):
+        assert redis_client.redis_set("k", "v", ttl=10, nx=True) is False
+
+
+@pytest.mark.parametrize("ttl", [None, 0, -1])
+def test_redis_set_nx_refuses_a_key_that_never_expires(clear_redis_env, ttl):
+    with pytest.raises(ValueError, match="positive ttl"):
+        redis_client.redis_set("k", "v", ttl=ttl, nx=True)
+
+
+@pytest.mark.skipif(not LIVE_REDIS_URL, reason="Redis not configured (set REDIS_URL)")
+def test_redis_set_nx_against_a_real_redis(monkeypatch):
+    monkeypatch.setenv("REDIS_URL", LIVE_REDIS_URL)
+    monkeypatch.delenv("REDIS_SENTINELS", raising=False)
+    redis_client.reset_client()
+    key = f"test:nx:{uuid.uuid4().hex}"
+    direct = redis.Redis.from_url(LIVE_REDIS_URL, decode_responses=True, socket_timeout=2)
+    try:
+        assert redis_client.redis_set(key, "first", ttl=30, nx=True) is True
+        assert redis_client.redis_set(key, "second", ttl=30, nx=True) is False
+        assert direct.get(key) == "first"
+        assert 0 < direct.ttl(key) <= 30
+    finally:
+        direct.delete(key)
+        direct.close()
 
 
 def test_redact_url_strips_password():

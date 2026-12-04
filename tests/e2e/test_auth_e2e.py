@@ -634,8 +634,8 @@ class TestSessionRevocation:
 
         This is the multi-session case: the caller's own token is blocklisted by
         jti, but a *second* live session (e.g. another device, or a stolen cookie)
-        is only killed by the tokens_valid_from epoch bump. In the test env Redis
-        is absent so the jti blocklist is a no-op — the epoch is what does the work.
+        is only killed by the tokens_valid_from epoch bump. The blocklist never
+        holds the old session's jti, so the epoch is what does the work.
 
         The old session lives on its OWN client so its httpOnly cookie jar isn't
         overwritten by the fresh token change-password sets on `client`. Since
