@@ -238,7 +238,7 @@ def _trip_locked(exc: BaseException) -> None:
     _down_until = _now() + BREAKER_OPEN_SECONDS
     if _state != "down":
         logger.warning(
-            "Redis unreachable, so caching and token revocation are off in this process; "
+            "Redis unreachable, so caching and the logout blocklist are off in this process; "
             "trying again every %ss: %s",
             BREAKER_OPEN_SECONDS,
             exc,
@@ -278,7 +278,7 @@ def _succeeded(probe: bool) -> None:
         return
     with _lock:
         if _state == "down":
-            logger.warning("Redis reachable again; caching and token revocation are back on")
+            logger.warning("Redis reachable again; caching and the logout blocklist are back on")
         elif _state == "unknown":
             logger.info("✓ Redis connected (%s)", _target)
         _state = "up"
@@ -399,6 +399,11 @@ def redis_status() -> str:
     if _run("PING", "", lambda c: bool(c.ping()), False):
         return "ok"
     return "disabled" if _disabled() else "down"
+
+
+def redis_disabled() -> bool:
+    """True when Redis is not configured, once a call has built the client. No call."""
+    return _disabled()
 
 
 def build_limiter_storage_uri() -> str:

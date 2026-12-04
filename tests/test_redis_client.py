@@ -1,6 +1,7 @@
 """Pure-unit tests for app.services.redis_client.
 
-None of these tests require a live Redis server. The connection modes that
+Only test_redis_set_nx_against_a_real_redis needs a live Redis server, and it skips
+without REDIS_URL. The connection modes that
 would normally reach out to Redis are exercised by mocking redis.from_url /
 redis.sentinel.Sentinel, and the fail-open helpers are tested in the
 Redis-disabled (client is None) state by clearing all Redis env vars. The
@@ -268,9 +269,8 @@ def test_redis_set_nx_refuses_a_key_that_never_expires(clear_redis_env, ttl):
 
 
 @pytest.mark.skipif(not LIVE_REDIS_URL, reason="Redis not configured (set REDIS_URL)")
-def test_redis_set_nx_against_a_real_redis(monkeypatch):
-    monkeypatch.setenv("REDIS_URL", LIVE_REDIS_URL)
-    monkeypatch.delenv("REDIS_SENTINELS", raising=False)
+def test_redis_set_nx_against_a_real_redis(clear_redis_env):
+    clear_redis_env.setenv("REDIS_URL", LIVE_REDIS_URL)
     redis_client.reset_client()
     key = f"test:nx:{uuid.uuid4().hex}"
     direct = redis.Redis.from_url(LIVE_REDIS_URL, decode_responses=True, socket_timeout=2)
@@ -551,7 +551,7 @@ def test_outage_logs_once_down_and_once_back(fake, clock, caplog):
     messages = [r.getMessage() for r in caplog.records if r.name == redis_client.__name__]
     assert [m.split(";")[0] for m in messages] == [
         "✓ Redis connected (redis://localhost:6379/0)",
-        "Redis unreachable, so caching and token revocation are off in this process",
+        "Redis unreachable, so caching and the logout blocklist are off in this process",
         "Redis reachable again",
     ]
     assert [r.levelname for r in caplog.records if r.name == redis_client.__name__] == [

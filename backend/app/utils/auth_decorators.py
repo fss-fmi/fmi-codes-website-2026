@@ -8,7 +8,7 @@ import jwt
 from flask import g, jsonify, request
 
 from app.services.auth_service import decode_token
-from app.services.redis_client import jittered_ttl, redis_get, redis_set
+from app.services.redis_client import jittered_ttl, redis_disabled, redis_get, redis_set
 
 logger = logging.getLogger(__name__)
 
@@ -138,8 +138,15 @@ def _token_predates_revocation_epoch(payload):
     if cached == "none":
         return False
     if cached is not None:
-        valid_from = datetime.fromisoformat(cached)
-        return int(iat) < int(valid_from.timestamp())
+        try:
+            epoch_seconds = int(_as_utc(datetime.fromisoformat(cached)).timestamp())
+        except ValueError:
+            # Answer from Postgres until the value expires or a password write replaces
+            # it. Never delete it: another request's delete could land after a password
+            # write stored its epoch, and a stale fill would then put the old one back.
+            logger.warning("Unreadable cached revocation epoch under %s", cache_key)
+        else:
+            return int(iat) < epoch_seconds
 
     from flask import current_app
 
@@ -180,14 +187,23 @@ def cache_revocation_epoch(role, user_id, epoch):
 
     Called by the password change and reset after their UPDATE commits. A plain SET,
     not a delete: a request that read the old value before the commit fills the cache
-    only with SET NX, so it can't replace this one. Fail-open: if Redis is down, the
-    reader finds no key and reads Postgres.
+    only with SET NX, so it can't replace this one. If the SET fails (Redis down, or this
+    process's breaker open), an older value cached before keeps accepting older sessions
+    until it expires, so the failure is logged. Without Redis configured nothing is cached.
     """
-    redis_set(
+    stored = redis_set(
         _epoch_cache_key(role, user_id),
         _as_utc(epoch).isoformat(),
         ttl=jittered_ttl(*_EPOCH_TTL),
     )
+    if not stored and not redis_disabled():
+        logger.warning(
+            "Revocation epoch of %s %s NOT cached: Redis is down, so an older cached "
+            "epoch may accept older sessions for up to %ss",
+            role,
+            user_id,
+            sum(_EPOCH_TTL),
+        )
 
 
 def _epoch_cache_key(role, user_id):

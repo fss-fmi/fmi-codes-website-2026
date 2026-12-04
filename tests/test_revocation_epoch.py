@@ -7,13 +7,15 @@ client behind the real redis_client helpers and breaker; the database is faked p
 """
 
 import contextlib
+import logging
 from datetime import UTC, datetime, timedelta
 
 import bcrypt
 import pytest
 from app.services import redis_client
 from app.services.auth_service import generate_token
-from app.utils.auth_decorators import _token_predates_revocation_epoch
+from app.utils.auth_decorators import _token_predates_revocation_epoch, cache_revocation_epoch
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 RIGHT_GUESS = "right-guess-1234"
 NEW_GUESS = "brand-new-guess-5678"
@@ -187,10 +189,32 @@ def test_a_password_reset_stores_the_epoch_it_committed(client, fake_redis, db):
 
 
 def test_a_naive_epoch_is_stored_as_utc(app_ctx, fake_redis):
-    from app.utils.auth_decorators import cache_revocation_epoch
-
     cache_revocation_epoch("participant", 1, EPOCH.replace(tzinfo=None))
     assert fake_redis.store[KEY] == "2026-12-04T10:00:00.750000+00:00"
+
+
+def test_an_epoch_write_redis_refuses_is_logged(app_ctx, fake_redis, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger="app.utils.auth_decorators")
+
+    def redis_is_down(*_a, **_k):
+        raise RedisConnectionError("refused")
+
+    monkeypatch.setattr(fake_redis, "set", redis_is_down)
+    monkeypatch.setattr(fake_redis, "setex", redis_is_down)
+    cache_revocation_epoch("participant", 1, EPOCH)
+    assert "Revocation epoch of participant 1 NOT cached: Redis is down" in caplog.text
+
+
+def test_an_epoch_write_without_redis_configured_logs_nothing(app_ctx, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger="app.utils.auth_decorators")
+    for name in ("REDIS_URL", "REDIS_SENTINELS", "REDIS_MASTER_NAME"):
+        monkeypatch.delenv(name, raising=False)
+    redis_client.reset_client()
+    try:
+        cache_revocation_epoch("participant", 1, EPOCH)
+    finally:
+        redis_client.reset_client()
+    assert "NOT cached" not in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +235,20 @@ def test_a_cached_epoch_is_compared_at_whole_seconds(app_ctx, fake_redis, monkey
     assert predates(SAME_SECOND) is False
     assert predates(SAME_SECOND - 1) is True
     assert reads == []
+
+
+def test_an_unreadable_cached_epoch_is_answered_from_postgres_and_kept(
+    app_ctx, fake_redis, monkeypatch
+):
+    """Never deleted: another request's delete could land after a password write stored
+    its epoch, and a stale SET NX fill would then put the old epoch back."""
+    reads = count_reads(monkeypatch, EPOCH)
+    fake_redis.store[KEY] = "not-an-epoch"
+    assert predates(SAME_SECOND - 1) is True
+    assert predates(SAME_SECOND) is False
+    assert reads == [1, 1]
+    assert fake_redis.store[KEY] == "not-an-epoch"
+    assert all(nx for _verb, _value, _ttl, nx in fake_redis.writes_to(KEY))
 
 
 @pytest.mark.parametrize(
