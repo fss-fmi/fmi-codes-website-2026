@@ -238,7 +238,7 @@ def _trip_locked(exc: BaseException) -> None:
     _down_until = _now() + BREAKER_OPEN_SECONDS
     if _state != "down":
         logger.warning(
-            "Redis unreachable, so caching and token revocation are off in this process; "
+            "Redis unreachable, so caching and the logout blocklist are off in this process; "
             "trying again every %ss: %s",
             BREAKER_OPEN_SECONDS,
             exc,
@@ -278,7 +278,7 @@ def _succeeded(probe: bool) -> None:
         return
     with _lock:
         if _state == "down":
-            logger.warning("Redis reachable again; caching and token revocation are back on")
+            logger.warning("Redis reachable again; caching and the logout blocklist are back on")
         elif _state == "unknown":
             logger.info("✓ Redis connected (%s)", _target)
         _state = "up"
@@ -337,8 +337,16 @@ def redis_get(key: str, default=None):
     return value if value is not None else default
 
 
-def redis_set(key: str, value: str, ttl: int | None = None) -> bool:
-    """Fail-open SET (with optional TTL in seconds). Returns True on success."""
+def redis_set(key: str, value: str, ttl: int | None = None, *, nx: bool = False) -> bool:
+    """Fail-open SET (with optional TTL in seconds). Returns True on success.
+
+    With *nx* the key is written only if it does not exist yet, and True means it was
+    written. *nx* needs a positive *ttl*: a key that is never overwritten must expire.
+    """
+    if nx:
+        if ttl is None or ttl <= 0:
+            raise ValueError("redis_set with nx=True needs a positive ttl")
+        return _run("SET", key, lambda c: bool(c.set(key, value, ex=ttl, nx=True)), False)
 
     def command(client):
         if ttl is not None and ttl > 0:
@@ -391,6 +399,11 @@ def redis_status() -> str:
     if _run("PING", "", lambda c: bool(c.ping()), False):
         return "ok"
     return "disabled" if _disabled() else "down"
+
+
+def redis_disabled() -> bool:
+    """True when Redis is not configured, once a call has built the client. No call."""
+    return _disabled()
 
 
 def build_limiter_storage_uri() -> str:

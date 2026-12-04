@@ -143,7 +143,7 @@ One of the 18 places at the event (`MAX_REGISTERED_TEAMS`).
 
 ### Revocation epoch
 
-`tokens_valid_from` on participants and mentors. Changing or resetting a password sets it to now, which rejects every login token issued before that moment.
+`tokens_valid_from` on participants and mentors. Changing or resetting a password sets it to now, which rejects every login token issued before that moment. The server caches it in Redis for about 45 s, and a password change or reset stores the new value there at once.
 
 ## S
 
