@@ -6,8 +6,8 @@ cluster after a merge is posted by [Cluster alerts](runbook/alerts.md).
 
 ## GitHub bot app for automated PRs
 
-The bump, migrate and promote workflows open their PRs as a GitHub App (`fmi-codes-bot`)
-instead of the built-in `GITHUB_TOKEN`. GitHub holds CI on a PR opened with `GITHUB_TOKEN`
+The bump, migrate, migration Job cleanup and promote workflows open their PRs as a GitHub App
+(`fmi-codes-bot`) instead of the built-in `GITHUB_TOKEN`. GitHub holds CI on a PR opened with `GITHUB_TOKEN`
 until someone clicks **Approve workflows to run**, and that token can't enable auto-merge,
 so without the app every staging bump stalls. One-time setup, by an org admin:
 
@@ -60,18 +60,18 @@ that doesn't reads the secrets as empty. Every job
 that reads one names its environment with `deployment: false`, so it adds nothing to the
 deployment history:
 
-| Environment | Secrets                                 | Job                                                                                                |
-| ----------- | --------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `slack`     | `SLACK_BOT_TOKEN`                       | `slack-pr-feed.yaml` `post`, `slack-ci-alerts.yaml` `notify`                                       |
-| `dockerhub` | `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` | `docker-cd.yaml` `build`                                                                           |
-| `bot-app`   | `BOT_APP_PRIVATE_KEY`                   | `flux-auto-pr.yaml` `open-pr`, `migrate-database.yaml` `migrate`, `promote-to-prod.yaml` `promote` |
+| Environment | Secrets                                 | Job                                                                                                                                  |
+| ----------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `slack`     | `SLACK_BOT_TOKEN`                       | `slack-pr-feed.yaml` `post`, `slack-ci-alerts.yaml` `notify`                                                                         |
+| `dockerhub` | `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` | `docker-cd.yaml` `build`                                                                                                             |
+| `bot-app`   | `BOT_APP_PRIVATE_KEY`                   | `flux-auto-pr.yaml` `open-pr`, `migrate-database.yaml` `migrate`, `clear-migrate-job.yaml` `clear`, `promote-to-prod.yaml` `promote` |
 
 Their triggers all run with `main`: `pull_request_target`, `issue_comment`, `workflow_run`,
 `schedule`, pushes to `main` and `workflow_dispatch` from `main`. Reviews can't, so the PR feed
 gets them through a [relay](#reviews-through-the-relay), and neither can Flux's pushes to
 `flux-image-updates`, so the bump workflow gets them through a [signal](#flux-bump-signal).
-Running **Build and Push Docker Image**, **Migrate database** or **Promote to production** by
-hand from a branch other than `main` is refused, and the failure posts in
+Running **Build and Push Docker Image**, **Migrate database**, **Clear migration Jobs** or
+**Promote to production** by hand from a branch other than `main` is refused, and the failure posts in
 `#actions-notifications`. `tests/test_workflow_secrets.py` fails when a job reads a secret
 outside these environments; only `GITHUB_TOKEN` is allowed.
 
@@ -146,7 +146,7 @@ that is ready for review to `#pr-updates`:
   clickable). A PR, review or comment counts only when the repo permission API says its
   author has `write` or `admin`. `author_association` is not used: `MEMBER` and
   `COLLABORATOR` include read-only access. Bots count only on PRs from this
-  repo's own branches (Flux bumps, migration PRs). If the check fails, nothing is posted. The
+  repo's own branches (Flux bumps, migration PRs and their cleanups). If the check fails, nothing is posted. The
   same check applies to each reviewer, commenter and pusher. Commit subjects are posted on the
   pusher's word, the way a title is posted on the author's.
 - **Only PRs from this repo's own branches are posted.** A fork's PR, its comments and its
@@ -264,8 +264,9 @@ posted.
 
 `.github/workflows/slack-ci-alerts.yaml` (logic in `.github/scripts/ci_alerts.py`) is the one
 handler for finished runs of CI, Build and Push Docker Image, Docs, Open PR for Flux image
-bump, Migrate database, Promote to production and Stateful tier. A workflow renamed or added there must be
-listed in its `workflow_run.workflows` by its exact `name:`.
+bump, Migrate database, Clear migration Jobs, Promote to production and Stateful tier. A
+workflow renamed or added there must be listed in its `workflow_run.workflows` by its exact
+`name:`; `tests/test_workflow_secrets.py` fails when a workflow with a `bot-app` job is missing.
 
 - **Failure** (also `timed_out`): one alert in `#actions-notifications` with the workflow,
   where it failed (`main`, a branch or the PR), the failed job and step, the commit, and the

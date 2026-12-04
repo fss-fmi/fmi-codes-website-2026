@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Render the db-migrate Job into an overlay and register it as a resource.
 # Used by .github/workflows/migrate-database.yaml and by CI to validate the result.
+# clear-migrate-job.sh removes it again a day later.
 #
 # Usage: render-migrate-job.sh <staging|prod> <run-id> <backend-image-tag> [k8s-dir]
 
@@ -34,9 +35,10 @@ sed -e "s/__RUN_ID__/$RUN_ID/g" -e "s/__IMAGE_TAG__/$TAG/g" \
 # overlay's `# {"$imagepolicy": ...}` markers, which silently stops Flux's
 # staging image automation.
 kustomization="$overlay/kustomization.yaml"
-if ! grep -q 'db-migrate-job.yaml' "$kustomization"; then
+line_re='^[[:space:]]*- db-migrate-job\.yaml[[:space:]]*(#.*)?$'
+if ! grep -Eq "$line_re" "$kustomization"; then
   sed -i -E 's#^([[:space:]]*)- \.\./\.\./base/app$#&\n\1- db-migrate-job.yaml#' "$kustomization"
-  grep -q 'db-migrate-job.yaml' "$kustomization" \
+  grep -Eq "$line_re" "$kustomization" \
     || die "could not add db-migrate-job.yaml to $kustomization resources"
 fi
 

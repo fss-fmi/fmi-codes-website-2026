@@ -174,9 +174,18 @@ class TestSecretsStayOnMain:
                     m = USES_RE.match(line)
                     if m and not PINNED_RE.fullmatch(m.group(1)):
                         unpinned.append(f"{path.name} {job_id}: {m.group(1)}")
-        assert token_jobs == 6
+        assert token_jobs == 7
         assert unpinned == []
         assert not PINNED_RE.fullmatch("docker/login-action@v3")
+
+    def test_ci_alerts_watches_every_bot_app_workflow(self):
+        bot_app = {
+            workflow_name(text)
+            for text in map(read, workflow_files())
+            if any(environment(b).get("name") == "bot-app" for b in jobs(text).values())
+        }
+        assert "Clear migration Jobs" in bot_app
+        assert bot_app - set(watched_workflows(read(CI_ALERTS))) == set()
 
 
 class TestReviewRelay:

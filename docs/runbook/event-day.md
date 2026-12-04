@@ -125,7 +125,11 @@ Anything here that restarts something is done now, not on the day.
   Keep the tab open, and log in again before the 3 days run out if the event outlasts them.
 - **Everyone is in place** with the role they hold ([During](#during)), 15 minutes before.
 - **Nothing is merging.** A merge to `main` rolls out staging on the same node, image pull
-  included, and takes CPU from prod. Hold merges until the rush is over.
+  included, and takes CPU from prod. Hold merges until the rush is over. A **Clear migration
+  Jobs** PR, staging's or prod's, still merges by itself; it touches only `infra/`, so nothing
+  is built or rolled out and Flux only prunes a finished migration Job. To hold even that, run
+  `gh workflow disable "Clear migration Jobs"` before the rush and
+  `gh workflow enable "Clear migration Jobs"` after.
 
 ## During
 
