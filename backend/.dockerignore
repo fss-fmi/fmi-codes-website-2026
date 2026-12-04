@@ -3,5 +3,6 @@
 database/seeds/mentors*.json
 !database/seeds/mentors.dev.json
 .env
+requirements-dev.txt
 __pycache__/
 *.py[cod]
