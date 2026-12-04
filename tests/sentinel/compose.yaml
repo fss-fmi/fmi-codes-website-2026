@@ -140,7 +140,7 @@ services:
       - >-
         { chown "$$(stat -c %u:%g /repo)" /results ||
         echo "chown failed: tests/sentinel/results keeps its owner" >&2; } &&
-        pip install -q -r backend/requirements.txt &&
+        pip install -q -r backend/requirements-dev.txt &&
         exec pytest -p no:cacheprovider -v --junitxml=/results/junit.xml
         tests/test_sentinel_live.py
     depends_on:

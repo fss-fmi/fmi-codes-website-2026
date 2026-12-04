@@ -1,10 +1,14 @@
-"""Each deploy pulls only what changed: no layer is stored twice and every build keeps its cache.
+"""The images hold only what production runs, and each deploy pulls only what changed.
 
 A `chown -R` or `chmod -R` over files an earlier `COPY` added writes every one of them into a
 new layer, so the image ships them twice and each deploy pulls them twice. A shared GitHub
 Actions cache scope makes each build overwrite the other's cache, so the backend reinstalls
 its dependencies into a new layer every time. On a slow link either one pushes an image pull
 past the Deployment's 10-minute progress deadline.
+
+The backend image installs `requirements.txt` alone. The test tooling (ruff, pytest and its
+plugins) lives in `requirements-dev.txt`, which the build context ignores, so the public
+production image never carries it (#334).
 """
 
 import re
@@ -17,6 +21,9 @@ ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILES = [ROOT / "backend" / "Dockerfile", ROOT / "frontend" / "Dockerfile"]
 WORKFLOW = ROOT / ".github" / "workflows" / "docker-cd.yaml"
 RECURSIVE = {"-R", "--recursive"}
+REQUIREMENTS = ROOT / "backend" / "requirements.txt"
+DEV_REQUIREMENTS = ROOT / "backend" / "requirements-dev.txt"
+TEST_TOOLING = {"ruff", "pytest", "pytest-xdist", "pytest-flask", "execnet"}
 
 
 def _instructions(text: str) -> list[tuple[str, str]]:
@@ -185,3 +192,52 @@ def test_the_public_backend_image_never_carries_the_real_mentor_seed():
     ignore = (ROOT / "backend" / ".dockerignore").read_text(encoding="utf-8").splitlines()
     assert "database/seeds/mentors*.json" in ignore
     assert "!database/seeds/mentors.dev.json" in ignore
+
+
+def _requirement_lines(path: Path) -> list[str]:
+    lines = (raw.strip() for raw in path.read_text(encoding="utf-8").splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+def _package_names(path: Path) -> set[str]:
+    """Canonical names of the packages a requirements file lists, options such as -r left out."""
+    names = set()
+    for line in _requirement_lines(path):
+        if line.startswith("-"):
+            continue
+        match = re.match(r"[A-Za-z0-9._-]+", line)
+        assert match, f"{path.name}: cannot read a package name from {line!r}"
+        names.add(re.sub(r"[-_.]+", "-", match[0]).lower())
+    return names
+
+
+def test_the_runtime_requirements_carry_no_test_tooling():
+    names = _package_names(REQUIREMENTS)
+    assert {"flask", "gunicorn"} <= names, f"runtime packages not found: {sorted(names)}"
+    assert not names & TEST_TOOLING, (
+        f"requirements.txt is what the image installs; move {sorted(names & TEST_TOOLING)} "
+        "to requirements-dev.txt"
+    )
+
+
+def test_the_dev_requirements_add_the_tooling_on_top():
+    """CI, the Sentinel stack and local venvs get the runtime packages plus the tooling."""
+    lines = _requirement_lines(DEV_REQUIREMENTS)
+    assert lines[0] == "-r requirements.txt"
+    assert any(line.startswith("ruff==") for line in lines), (
+        "ruff stays pinned to one exact version: its format style changes between releases"
+    )
+    assert {"pytest", "pytest-xdist", "pytest-flask"} <= _package_names(DEV_REQUIREMENTS)
+
+
+def test_the_backend_image_installs_only_the_runtime_requirements():
+    steps = _final_stage(DOCKERFILES[0].read_text(encoding="utf-8"))
+    installs = [args for keyword, args in steps if keyword == "RUN" and "pip install" in args]
+    assert len(installs) == 1, installs
+    words = shlex.split(installs[0])
+    files = [words[i + 1] for i, word in enumerate(words[:-1]) if word in {"-r", "--requirement"}]
+    assert files == ["requirements.txt"], files
+    copies = [f"{k} {a}" for k, a in steps if k in {"COPY", "ADD"} and "requirements-dev" in a]
+    assert not copies, copies
+    ignore = (ROOT / "backend" / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    assert "requirements-dev.txt" in ignore, "COPY . . would put the dev file in the image"
