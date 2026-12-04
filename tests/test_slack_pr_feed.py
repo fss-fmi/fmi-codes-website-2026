@@ -411,11 +411,11 @@ class TestFluxBumps:
             "⬆️ staging images bumped `1792976992-d6162fc` → `1793041510-85d3415` · "
         )
 
-    def test_branch_named_like_flux_on_a_fork_is_a_normal_pr(self, flux_feed, slack):
+    def test_branch_named_like_flux_on_a_fork_posts_nothing(self, flux_feed, slack):
         pr = self.bump()
         pr["head"]["repo"] = {"full_name": "mallory/fork"}
         target(flux_feed, "opened", pr)
-        assert slack.messages[0]["text"].startswith("🟢")
+        assert slack.messages == []
 
 
 class TestMain:
