@@ -199,6 +199,17 @@ class TestReviewRelay:
         assert "workflow_run" in triggers(text)
         assert watched_workflows(text) == [workflow_name(read(REVIEW_RELAY))]
 
+    def test_the_feed_job_never_starts_for_a_fork(self):
+        job = "\n".join(jobs(read(PR_FEED))["post"])
+        assert (
+            "(github.event_name != 'pull_request_target'"
+            " || github.event.pull_request.head.repo.full_name == github.repository)"
+        ) in job
+        assert (
+            "github.event.workflow_run.event == 'pull_request_review'"
+            " && github.event.workflow_run.head_repository.full_name == github.repository"
+        ) in job
+
     def test_ci_alerts_watches_neither_the_relay_nor_the_feed(self):
         watched = watched_workflows(read(CI_ALERTS))
         assert "CI" in watched

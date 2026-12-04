@@ -14,8 +14,13 @@ name: Slack PR feed
 # A pull_request_review run runs on the PR's merge ref, so it can't have it:
 # reviews come through the PR review relay instead, a secretless workflow whose
 # file is taken from the PR's merge ref. Its finished run starts this one on
-# workflow_run, from main, and the script reads the PR's reviews from the API. That
-# also posts reviews on fork PRs.
+# workflow_run, from main, and the script reads the PR's reviews from the API.
+#
+# Only PRs from this repo's own branches are posted. The job is skipped for a
+# fork's PR events and review relay runs, so a fork never starts a run that holds
+# the token; a comment's PR is only known after the script reads it, which then
+# drops fork PRs. pull_request_target needs the repo's Actions policy that allows
+# it for this workflow (docs/github-automation.md).
 # Skips quietly while SLACK_BOT_TOKEN or SLACK_PR_CHANNEL_ID is unset.
 
 on:
@@ -47,7 +52,10 @@ permissions:
 
 jobs:
   post:
-    if: (github.event_name != 'issue_comment' || (github.event.issue.pull_request && github.event.comment.user.type != 'Bot')) && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request_review')
+    if: >-
+      (github.event_name != 'issue_comment' || (github.event.issue.pull_request && github.event.comment.user.type != 'Bot'))
+      && (github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'pull_request_review' && github.event.workflow_run.head_repository.full_name == github.repository))
+      && (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:

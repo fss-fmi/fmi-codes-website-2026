@@ -11,7 +11,8 @@ One parent message per ready PR, edited in place as its state changes; every
 later event is a one-line reply in its thread. The first reply lists the commits
 the PR was posted with, and each later push lists its new ones (issue #171).
 Draft PRs post nothing until they are ready. Flux image-bump PRs get a single
-one-liner, edited in place, no thread.
+one-liner, edited in place, no thread. Only PRs from this repo's own branches
+are posted: a fork's PR, its comments and its reviews post nothing.
 """
 
 import json
@@ -53,7 +54,7 @@ COMMIT_POLLS = 3
 # Slack and GitHub clocks can disagree by this much.
 CLOCK_SKEW_SECONDS = 60
 # A relay scan posts no review older than this before its run, so the first
-# scan of a PR whose reviews were never posted (a fork's) doesn't flood its thread.
+# scan of a PR whose reviews were never posted doesn't flood its thread.
 REVIEW_WINDOW_SECONDS = 3600
 # A relay scan waits for a missing parent only if the PR turned open this recently.
 PARENT_WAIT_SECONDS = 300
@@ -86,9 +87,13 @@ def ancestors(sha: str, by_sha: dict[str, dict]) -> set[str]:
     return seen
 
 
+def from_this_repo(pr: dict, repo: str) -> bool:
+    """Whether the PR's head branch lives in *repo*. A deleted fork has no head repo."""
+    return (pr["head"].get("repo") or {}).get("full_name") == repo
+
+
 def is_flux_bump(pr: dict, repo: str) -> bool:
-    head_repo = (pr["head"].get("repo") or {}).get("full_name")
-    return pr["head"]["ref"] == FLUX_BRANCH and head_repo == repo
+    return pr["head"]["ref"] == FLUX_BRANCH and from_this_repo(pr, repo)
 
 
 def pr_state(pr: dict) -> str:
@@ -115,13 +120,12 @@ def transition_text(event: dict, pr: dict) -> str:
     return f"🟢 ready for review again ({actor})"
 
 
-def parent_text(pr: dict, repo: str) -> str:
+def parent_text(pr: dict) -> str:
     status = STATUS_EMOJI[pr_state(pr)]
-    head_repo = (pr["head"].get("repo") or {}).get("full_name")
-    head = pr["head"]["ref"] if head_repo == repo else pr["head"]["label"]
     return (
         f"{status} *{link(pr['html_url'], pr['title'])}* · #{pr['number']}"
-        f" · {escape(pr['user']['login'])} · `{escape(pr['base']['ref'])}` ← `{escape(head)}`"
+        f" · {escape(pr['user']['login'])}"
+        f" · `{escape(pr['base']['ref'])}` ← `{escape(pr['head']['ref'])}`"
     )
 
 
@@ -133,7 +137,6 @@ def subject(message: str) -> str:
 
 
 def changes_url(pr: dict, base: str, head: str) -> str:
-    # The PR's own range view also works for commits that live in a fork.
     return f"{pr['html_url']}/files/{base}..{head}"
 
 
@@ -318,7 +321,7 @@ class Feed:
         # Keep the head the parent was posted at: this run is not ordered with
         # push runs, so writing the current head here could skip their commits.
         meta = self._meta(pr, "pr", meta_payload(parent).get("head"))
-        self.slack.update(self.channel, parent["ts"], parent_text(pr, self.repo), metadata=meta)
+        self.slack.update(self.channel, parent["ts"], parent_text(pr), metadata=meta)
 
     def can_push(self, user: dict, pr: dict) -> bool:
         head_repo = (pr["head"].get("repo") or {}).get("full_name")
@@ -345,6 +348,9 @@ class Feed:
             pr = self.github(f"/repos/{self.repo}/pulls/{event['issue']['number']}")
         else:
             pr = event["pull_request"]
+        if not from_this_repo(pr, self.repo):
+            logger.info("#%s is from a fork; not posted", pr["number"])
+            return
         if not self.can_push(pr["user"], pr):
             logger.info(
                 "#%s is by %s, who can't push here; not posted", pr["number"], pr["user"]["login"]
@@ -368,7 +374,7 @@ class Feed:
         if not parent:
             if action in CREATES_PARENT and new == "open":
                 head = pr["head"].get("sha")
-                ts = self._post_parent(pr, parent_text(pr, self.repo), "pr", head)
+                ts = self._post_parent(pr, parent_text(pr), "pr", head)
                 self._post_opening_commits(pr, ts, head)
             return
         old = meta_payload(parent).get("state")
@@ -573,6 +579,9 @@ class Feed:
         return [pr for pr in map(reread, maybe) if live(pr)]
 
     def _post_reviews(self, pr: dict, run_created: float) -> None:
+        if not from_this_repo(pr, self.repo):
+            logger.info("#%s is from a fork; its reviews are not posted", pr["number"])
+            return
         if not self.can_push(pr["user"], pr):
             logger.info("#%s is by %s, who can't push here", pr["number"], pr["user"]["login"])
             return
