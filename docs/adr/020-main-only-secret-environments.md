@@ -1,6 +1,6 @@
 # ADR-020: Workflow secrets in `main`-only environments, reviews and Flux bumps through secretless workflows
 
-**Status**: accepted.
+**Status**: accepted. Narrowed for forks: the Slack PR feed now posts only PRs from this repo's own branches, so reviews on fork PRs no longer post and no fork starts a run that holds the Slack token ([GitHub automation](../github-automation.md#slack-pr-feed)).
 
 ## Context
 

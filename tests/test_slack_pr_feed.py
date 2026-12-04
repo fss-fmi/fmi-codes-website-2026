@@ -315,12 +315,6 @@ class TestThread:
         assert "#7" in text and "alice" in text
         assert "`main` ← `feat/x`" in text
 
-    def test_fork_head_shows_owner(self, feed, slack):
-        pr = make_pr(head="patch-1")
-        pr["head"]["repo"] = {"full_name": "mallory/fork"}
-        target(feed, "opened", pr)
-        assert "← `alice:patch-1`" in slack.parents[0]["text"]
-
     def test_title_is_escaped(self, feed, slack):
         target(feed, "opened", make_pr(title="<!channel> & <@U1>"))
         text = slack.parents[0]["text"]
@@ -417,11 +411,11 @@ class TestFluxBumps:
             "⬆️ staging images bumped `1792976992-d6162fc` → `1793041510-85d3415` · "
         )
 
-    def test_branch_named_like_flux_on_a_fork_is_a_normal_pr(self, flux_feed, slack):
+    def test_branch_named_like_flux_on_a_fork_posts_nothing(self, flux_feed, slack):
         pr = self.bump()
         pr["head"]["repo"] = {"full_name": "mallory/fork"}
         target(flux_feed, "opened", pr)
-        assert slack.messages[0]["text"].startswith("🟢")
+        assert slack.messages == []
 
 
 class TestMain:
@@ -573,6 +567,19 @@ class TestTrust:
         target(feed, "edited", outsider_pr(), changes={"title": {"from": "x"}})
         assert slack.messages == []
 
+    def test_writers_fork_prs_post_nothing(self, slack):
+        api = github_stub()
+        feed = pr_feed.Feed(slack, CHANNEL, REPO, github=api)
+        pr = make_pr(head="patch-1")
+        pr["head"]["repo"] = {"full_name": "alice/fork"}
+        for action in ("opened", "ready_for_review", "reopened"):
+            target(feed, action, pr)
+        target(feed, "edited", pr, changes={"title": {"from": "x"}})
+        pr["head"]["repo"] = None
+        target(feed, "opened", pr)
+        assert slack.messages == []
+        assert api.calls == []
+
     def test_outsider_pr_from_an_existing_repo_branch_posts_nothing(self, slack):
         pr = outsider_pr()
         pr["head"]["repo"] = {"full_name": REPO}
@@ -714,6 +721,15 @@ class TestComments:
         f = pr_feed.Feed(slack, CHANNEL, REPO, github=api)
         f.handle("issue_comment", comment_event())
         assert slack.messages == []
+
+    def test_writer_comment_on_a_fork_pr_posts_nothing(self, cfeed, slack, api):
+        fork = make_pr()
+        fork["head"]["repo"] = {"full_name": "alice/fork"}
+        api.state["pr"] = fork
+        calls = len(api.calls)
+        cfeed.handle("issue_comment", comment_event())
+        assert slack.replies == []
+        assert not any(c.endswith("/permission") for c in api.calls[calls:])
 
     def test_issue_comments_and_drafts_post_nothing(self, cfeed, slack, api):
         cfeed.handle("issue_comment", comment_event(issue_is_pr=False))
@@ -1285,8 +1301,6 @@ class TestSlackReplies:
 class TestReviewRelay:
     """Reviews reach the thread through the relay's workflow_run scan (issue #163)."""
 
-    FORK = {"full_name": "alice/fork", "owner": {"login": "alice"}}
-
     @staticmethod
     def keys(slack, number=7):
         """The review keys posted in PR *number*'s thread, oldest first."""
@@ -1299,10 +1313,10 @@ class TestReviewRelay:
         return [k for k in keys if k.startswith("review:")]
 
     @staticmethod
-    def fork_pr(number=7, **kw):
-        """A PR from a writer's fork: alice can push here."""
+    def branch_pr(number=7, **kw):
+        """A PR from a branch of this repo, found by its head label when the run lists none."""
         pr = make_pr(number=number, head="patch-1", **kw)
-        pr["head"]["repo"] = {"full_name": "alice/fork"}
+        pr["head"]["label"] = "fss-fmi:patch-1"
         pr.setdefault("updated_at", "2026-11-03T00:59:00Z")
         return pr
 
@@ -1337,37 +1351,44 @@ class TestReviewRelay:
         assert f"/repos/{REPO}/pulls/3" not in feed.github.calls
         assert f"/repos/{REPO}/pulls" not in feed.github.calls
 
-    def test_fork_pr_is_found_by_its_head(self, feed, slack):
-        pr = self.fork_pr()
+    def test_pr_missing_from_the_run_is_found_by_its_head(self, feed, slack):
+        pr = self.branch_pr()
         target(feed, "opened", pr)
         feed.github.listed = [pr]
-        # A deleted fork: no owner to look the PR up by.
+        # No head repo: no owner to look the PR up by.
         review(
             feed, pr, rest_review("approved", review_id=1), pull_requests=[], head_repository=None
         )
         assert self.keys(slack) == []
-        review(
-            feed,
-            pr,
-            rest_review("approved", review_id=2),
-            pull_requests=[],
-            head_repository=self.FORK,
-        )
+        review(feed, pr, rest_review("approved", review_id=2), pull_requests=[])
         assert self.keys(slack) == ["review:1", "review:2"]
 
+    def test_fork_pr_reviews_post_nothing(self, feed, slack):
+        pr = make_pr(head="patch-1", updated_at="2026-11-03T00:59:00Z")
+        pr["head"]["repo"] = {"full_name": "alice/fork"}
+        feed.github.listed = [pr]
+        fork = {"full_name": "alice/fork", "owner": {"login": "alice"}}
+        review(feed, pr, rest_review("approved"), pull_requests=[], head_repository=fork)
+        assert slack.messages == []
+        assert not any(
+            c.endswith(("/permission", "/events", "/reviews")) for c in feed.github.calls
+        )
+
     def test_a_reused_head_branch_takes_the_pr_at_the_reviewed_commit(self, feed, slack):
-        target(feed, "opened", self.fork_pr(number=5))
-        target(feed, "opened", self.fork_pr(number=7))
-        old = self.fork_pr(number=5, state="closed", merged=True, updated_at="2025-01-01T00:00:00Z")
+        target(feed, "opened", self.branch_pr(number=5))
+        target(feed, "opened", self.branch_pr(number=7))
+        old = self.branch_pr(
+            number=5, state="closed", merged=True, updated_at="2025-01-01T00:00:00Z"
+        )
         target(feed, "closed", old)
         old["head"]["sha"] = "oldsha"
-        new = self.fork_pr(number=7)
+        new = self.branch_pr(number=7)
         new["head"]["sha"] = "newsha"
         feed.github.listed = [old, new]
         feed.github.reviews.append(rest_review("approved"))
 
         # Pushed since the review: no PR is at its commit, so only the open one counts.
-        run = relay_run(new, head_sha="pushedsince", pull_requests=[], head_repository=self.FORK)
+        run = relay_run(new, head_sha="pushedsince", pull_requests=[])
         feed.handle("workflow_run", run)
         assert self.keys(slack, 7) == ["review:1"]
         assert self.keys(slack, 5) == []
@@ -1375,7 +1396,7 @@ class TestReviewRelay:
         assert f"/repos/{REPO}/pulls/5" not in feed.github.calls
 
         # A review on the merged PR: its head is the reviewed commit.
-        run = relay_run(old, head_sha="oldsha", pull_requests=[], head_repository=self.FORK)
+        run = relay_run(old, head_sha="oldsha", pull_requests=[])
         feed.handle("workflow_run", run)
         assert self.keys(slack, 5) == ["review:1"]
         assert self.keys(slack, 7) == ["review:1"]

@@ -149,7 +149,11 @@ that is ready for review to `#pr-updates`:
   repo's own branches (Flux bumps, migration PRs). If the check fails, nothing is posted. The
   same check applies to each reviewer, commenter and pusher. Commit subjects are posted on the
   pusher's word, the way a title is posted on the author's.
-- Reviews on PRs from forks are posted too, through the [relay](#reviews-through-the-relay).
+- **Only PRs from this repo's own branches are posted.** A fork's PR, its comments and its
+  reviews post nothing, a writer's fork included. The job's `if` skips a fork's PR events and
+  review relay runs, so a fork never starts a run that holds the token. A comment event
+  doesn't say where its PR's head is, so that run starts, and the script drops the comment
+  after reading the PR.
 
 The parent is found again through Slack message metadata, so nothing else stores state. Two
 runs for the same PR can both find no parent and both post one; each run checks again right
@@ -182,6 +186,28 @@ Docker Hub or bot token pin every action by commit SHA (`tests/test_workflow_sec
 pinning the rest is tracked in
 [#164](https://github.com/fss-fmi/fmi-codes-website-2026/issues/164).
 
+GitHub blocks `pull_request_target` in public repos unless an Actions policy allows it, and
+fails every run of such a workflow at startup ("GitHub restricts `pull_request_target` on
+public repositories by default"). The repo has one policy, which allows the three events this
+workflow uses. Its event rule is a list of allowed events, so the policy names this
+workflow's path and leaves every other workflow alone. A repo admin creates it once:
+
+```bash
+gh api -X POST -H "X-GitHub-Api-Version: 2026-03-10" \
+  repos/fss-fmi/fmi-codes-website-2026/actions/policies --input - <<'EOF'
+{
+  "name": "Slack PR feed: allow pull_request_target",
+  "enforcement": "active",
+  "conditions": {"workflow_path": {"include": [".github/workflows/slack-pr-feed.yaml"], "exclude": []}},
+  "rules": [{"type": "restrict_action_events",
+             "parameters": {"allowed_events": ["pull_request_target", "issue_comment", "workflow_run"]}}]
+}
+EOF
+```
+
+It shows under **Settings → Actions → Policies**. A trigger added to the workflow must be added
+to the policy too, or its runs fail at startup.
+
 It skips quietly until it is configured. One-time setup, in the Slack app that already holds
 the migration and bug-report webhooks (a workspace admin may have to approve new scopes):
 
@@ -212,7 +238,7 @@ so `.github/workflows/pr-review-relay.yaml` (**PR review relay**) takes the revi
 instead: no permissions, no secrets, no checkout and one step that does nothing. When its run
 finishes, the feed starts on `workflow_run` from `main` and reads the PR's reviews from the
 API. It trusts the relay run only for which PR it points at: the run's PR list, filtered to
-this repo, or for a fork PR its head owner and branch. Every PR at the reviewed commit is
+this repo, or when that is empty the PRs from its head branch. Every PR at the reviewed commit is
 scanned (one branch can be PR'd into two bases); when none is there (pushed since the review,
 or a reused head branch name), the open PRs and those updated in the last hour are. A review
 on a merged or closed PR posts in its thread too.
@@ -221,7 +247,7 @@ Each scan posts every review the thread lacks (keyed by review id, so a review t
 `pull_request_review` path posted is never posted again), with the same checks as before: no
 bots, only reviewers who can push, approvals, change requests and "Comment" reviews with a
 summary, nothing on a draft or a Flux bump. It leaves out reviews submitted more than an hour
-before the relay run, so the first scan of a fork PR doesn't post its whole history. It also
+before the relay run, so a first scan doesn't post a PR's whole history. It also
 leaves out reviews submitted while the PR was a draft, taken from the PR's `convert_to_draft`
 and `ready_for_review` issue events (a PR opened as a draft has only the second; reading them
 is why the workflow holds `issues: read`), so a review made while it was open still posts after
@@ -229,8 +255,8 @@ a later draft round. A PR opened or made ready in the last 5 minutes may not hav
 yet, since that run is outside the relay's queue, so the scan waits up to a minute for it.
 
 Relay runs for one head repo and branch queue in order; when GitHub cancels a pending one, the
-newest scan posts its reviews. A fork PR's relay run may first wait for the fork workflow
-approval in the repo hardening above, so its reviews can post late. The relay's file comes
+newest scan posts its reviews. A fork PR's relay run still runs, holding nothing, but the feed
+job it starts is skipped. The relay's file comes
 from the PR's merge ref, so a PR that edits it can only stop its own reviews from being
 posted.
 
