@@ -272,7 +272,7 @@ spec:
                   description: 'No cloudflared pod in {{ $labels.namespace }} holds a connection to Cloudflare, so https://fmicodes.com shows Cloudflare''s tunnel error page.'
                   runbook_url: https://fss-fmi.github.io/fmi-codes-website-2026/runbook/cloudflare/
               # What visitors get, which Flask can't see: ingress-nginx's 502s and 504s, a 503
-              # with no ready pod, and requests cloudflared couldn't complete. cloudflared's
+              # with no ready pod and requests cloudflared couldn't complete. cloudflared's
               # request errors also count visitors who gave up and Cloudflare's 100 s cutoff,
               # hence the floor. A 5xx series exists only after its first 5xx, so the two sides
               # share one sum: `+` would drop the result whenever one is missing (ADR-023).

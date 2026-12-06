@@ -29,7 +29,10 @@ bootstrapped before the label existed run `kubectl apply -f infra/k8s/flux/self.
   namespace. The title links to this page. A crash loop inhibits the `KubePodNotReady` of the
   same pod and the replica and rollout alerts of its namespace, so one incident posts once.
   `CloudflareTunnelDown` does the same for `cloudflared`'s own pod, Deployment and `TargetDown`
-  alerts, and `SiteHighErrorRate` for `BackendHighErrorRate` in its namespace.
+  alerts, and `SiteHighErrorRate` for `BackendHighErrorRate` in its namespace. A muted alert's
+  reminders and `✅ Resolved` are muted too, so a `BackendHighErrorRate` that posted first goes
+  quiet while the site alert fires and may never post its Resolved
+  ([ADR-023](../adr/023-site-errors-from-the-tunnel.md)).
 - **Flux** (`flux/notifications.yaml`) posts reconcile errors: a Kustomization that won't apply
   or fails its health check after a merge, a failed HelmRelease, a source or image scan that
   can't fetch, image automation that can't push its bump. Info events (successful applies,
