@@ -23,7 +23,8 @@ infra/k8s/
                    base/app/     namespace, backend, frontend
                    base/ingress/ security-headers, ingress
                    base/observability/ kube-prometheus-stack, its Grafana and operator Roles (rbac.yaml),
-                                       Grafana tailnet Ingress, ServiceMonitor (shared)
+                                       Grafana tailnet Ingress, backend ServiceMonitor (shared),
+                                       cloudflared PodMonitor (prod)
                    base/tailscale/     Tailscale operator (shared)
                    base/flux-relay/    replies "recovered" under Flux's Slack errors (shared, in flux-system)
   overlays/      per-env overlays layered on base
@@ -533,9 +534,11 @@ Health endpoints: `GET /api/health` (liveness, touches nothing) and `GET /api/he
 (readiness — pooled `SELECT 1` + Redis ping; Postgres gates readiness, Redis is fail-open).
 Both probes give a request 10 s, since under load a probe waits for a thread like any request.
 Overload reaches every pod at once, so readiness drops a pod from the Service only after 12
-misses (2 min) and liveness restarts it after 30 (5 min); Gunicorn's own 120 s worker timeout
-replaces a single hung worker inside a pod
-([ADR-016](../adr/016-shed-password-hashes.md)).
+misses (2 min) and liveness restarts it after 30 (5 min)
+([ADR-016](../adr/016-shed-password-hashes.md)). Gunicorn's own 120 s timeout replaces a worker
+whose main loop stalls, never a single hung request thread: that one waits until ingress-nginx
+gives up after 60 s, which on prod `SiteHighErrorRate` counts
+([ADR-023](../adr/023-site-errors-from-the-tunnel.md)).
 
 Password hashes are capped per pod: `HASH_SLOTS` comes from the container's CPU limit through
 the downward API, one slot per core, so keep the limit whole cores (`test_capacity_budget.py`
@@ -734,11 +737,11 @@ and, for what the stack may read, [ADR-021](../adr/021-monitoring-reads-no-secre
 `flux/source.yaml`, none of which depends on an app env, so a cluster with only staging
 bootstrapped gets the whole stack:
 
-| Kustomization             | Path                          | What it installs                                           |
-| ------------------------- | ----------------------------- | ---------------------------------------------------------- |
-| `fmi-codes-observability` | `base/observability`          | `kps` HelmRelease, its Roles and Grafana's tailnet Ingress |
-| `fmi-codes-monitors`      | `base/observability/monitors` | the backend ServiceMonitor (waits for the chart's CRDs)    |
-| `fmi-codes-tailscale`     | `base/tailscale`              | the Tailscale operator HelmRelease (namespace `tailscale`) |
+| Kustomization             | Path                          | What it installs                                                                       |
+| ------------------------- | ----------------------------- | -------------------------------------------------------------------------------------- |
+| `fmi-codes-observability` | `base/observability`          | `kps` HelmRelease, its Roles and Grafana's tailnet Ingress                             |
+| `fmi-codes-monitors`      | `base/observability/monitors` | the backend ServiceMonitor and the cloudflared PodMonitor (waits for the chart's CRDs) |
+| `fmi-codes-tailscale`     | `base/tailscale`              | the Tailscale operator HelmRelease (namespace `tailscale`)                             |
 
 A values change merged to `main` rolls out with no script run. Staging's tailnet Ingress has
 its own Kustomization, `fmi-codes-staging-tailnet` ([Phase 4](#4--ingress)); it uses the
@@ -781,17 +784,19 @@ and can't start without it; only the copy for Flux is skipped, with a warning. A
 `kubectl apply -f infra/k8s/flux/source.yaml`.
 
 One stack scrapes **both** app namespaces. Monitoring is independent of the app tier, but an
-app must be running for the ServiceMonitor to have a scrape target.
+app must be running for the ServiceMonitor to have a scrape target. The `cloudflared` PodMonitor
+has one only on the cluster that serves the tunnel: elsewhere its pods wait for the Secret
+with no address.
 
-|                                    | value                                   | why                                                                          |
-| ---------------------------------- | --------------------------------------- | ---------------------------------------------------------------------------- |
-| namespace                          | `monitoring`                            | kube-prometheus-stack convention; single shared stack                        |
-| scrapes                            | `fmi-codes` **and** `fmi-codes-staging` | one ServiceMonitor, `namespaceSelector.matchNames` lists both                |
-| retention                          | `14d`                                   | two weeks of history, enough to see a slow trend like a leak                 |
-| Prometheus PVC                     | 5Gi                                     | the TSDB survives restarts and `wsl --shutdown`                              |
-| Grafana PVC                        | 1Gi                                     | dashboards, users and sessions survive restarts                              |
-| alertmanager                       | **on**                                  | posts cluster failures to Slack ([Cluster alerts](alerts.md#cluster-alerts)) |
-| node-exporter + kube-state-metrics | **on**                                  | they produce the node/pod resource series — the whole point                  |
+|                                    | value                                   | why                                                                                                                        |
+| ---------------------------------- | --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| namespace                          | `monitoring`                            | kube-prometheus-stack convention; single shared stack                                                                      |
+| scrapes                            | `fmi-codes` **and** `fmi-codes-staging` | the backend ServiceMonitor, `namespaceSelector.matchNames` lists both; the `cloudflared` PodMonitor lists `fmi-codes` only |
+| retention                          | `14d`                                   | two weeks of history, enough to see a slow trend like a leak                                                               |
+| Prometheus PVC                     | 5Gi                                     | the TSDB survives restarts and `wsl --shutdown`                                                                            |
+| Grafana PVC                        | 1Gi                                     | dashboards, users and sessions survive restarts                                                                            |
+| alertmanager                       | **on**                                  | posts cluster failures to Slack ([Cluster alerts](alerts.md#cluster-alerts))                                               |
+| node-exporter + kube-state-metrics | **on**                                  | they produce the node/pod resource series — the whole point                                                                |
 
 Resource requests+limits are set on every component (see `base/observability/helmrelease.yaml`
 `spec.values`) to bound the stack's footprint — it adds roughly 600–900Mi to the node, so the
@@ -806,9 +811,10 @@ Reaching Grafana and staging, the tailnet setup and moving them to another clust
 **App-only dashboards:** Grafana → Dashboards → **FMI Codes** folder → **FMI Production** or
 **FMI Staging**. Each shows, for its namespace: request rate, request duration (p50/p95/p99),
 the share of requests answered with a 5xx (what `BackendHighErrorRate` alerts on, plus a
-2-minute line), 429s by route, register and login p95, password hash sheds, backend CPU per
-pod against its limit and how throttled it is, backend pods ready and restarted, emails by
-kind and result plus the node's CPU. The namespace is hardcoded, so there is no shared
+2-minute line), on **FMI Production** the share of requests to `fmicodes.com` that failed at
+the tunnel (what `SiteHighErrorRate` alerts on), 429s by route, register and login p95,
+password hash sheds, backend CPU per pod against its limit and how throttled it is, backend
+pods ready and restarted, emails by kind and result plus the node's CPU. The namespace is hardcoded, so there is no shared
 dropdown or data mixing between envs. They are the screen for the registration rush
 ([Event day](event-day.md#during)). They are provisioned
 from `grafana.dashboards` in the Helm values on every chart reconcile, so there is nothing to
@@ -823,6 +829,9 @@ to 7d. A steadily climbing line that never plateaus is the leak signature.
 ```bash
 kubectl -n monitoring port-forward svc/kps-prometheus 9090:9090
 # http://localhost:9090 -> Status -> Targets -> the fmi-codes-backend target is UP
+# On the cluster serving the tunnel, monitoring/cloudflared is UP too, and the query
+# cloudflared_tunnel_total_requests returns a series per pod (a cloudflared bump that renames
+# it leaves SiteHighErrorRate silent)
 ```
 
 > **The app `/metrics` gotcha.** The exporter registers `/metrics` at the backend ROOT, but the

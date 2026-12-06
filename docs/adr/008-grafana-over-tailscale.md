@@ -14,7 +14,7 @@ A second, per-environment stack was rejected: kube-prometheus-stack CRDs are clu
 
 ## Decision
 
-- **One stack for both environments**, installed by its own Flux Kustomization that depends on no app environment. A single ServiceMonitor scrapes `fmi-codes` and `fmi-codes-staging`.
+- **One stack for both environments**, installed by its own Flux Kustomization that depends on no app environment. A single ServiceMonitor scrapes `fmi-codes` and `fmi-codes-staging`; a PodMonitor for prod's `cloudflared` came later ([ADR-023](023-site-errors-from-the-tunnel.md)).
 - **Grafana is reachable only over a Tailscale tailnet.** The Tailscale Kubernetes operator (its own Flux Kustomization) serves an Ingress with `ingressClassName: tailscale` as `https://grafana.<tailnet>.ts.net`, with a certificate it provisions. Traffic goes from the viewer's device to a proxy pod and then to the Grafana Service, without touching ingress-nginx.
 - **The tailnet belongs to the `fss-fmi` GitHub org.** Developers join with their GitHub login and an admin approves them. The cluster joins as tagged devices (`tag:k8s`) through an OAuth client, so whoever hosts the hardware needs no account. The tailnet policy lets one group of named developers reach `tag:k8s` on port 443 and lets `tag:k8s` reach nothing.
 - **The Grafana admin password and the Tailscale OAuth client are SOPS secrets with one copy per environment.** They are cluster-wide objects, so `deploy-observability.sh` and `rotate-secret.sh` label the live Secret with the environment it came from and refuse to replace it with the other environment's copy.

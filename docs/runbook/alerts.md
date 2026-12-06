@@ -28,7 +28,11 @@ bootstrapped before the label existed run `kubectl apply -f infra/k8s/flux/self.
   the namespace alone can't tell them from the monitoring stack's own); the text names the
   namespace. The title links to this page. A crash loop inhibits the `KubePodNotReady` of the
   same pod and the replica and rollout alerts of its namespace, so one incident posts once.
-  `CloudflareTunnelDown` does the same for `cloudflared`'s own pod and Deployment alerts.
+  `CloudflareTunnelDown` does the same for `cloudflared`'s own pod, Deployment and `TargetDown`
+  alerts, and `SiteHighErrorRate` for `BackendHighErrorRate` in its namespace. A muted alert's
+  reminders and `✅ Resolved` are muted too, so a `BackendHighErrorRate` that posted first goes
+  quiet while the site alert fires and may never post its Resolved
+  ([ADR-023](../adr/023-site-errors-from-the-tunnel.md)).
 - **Flux** (`flux/notifications.yaml`) posts reconcile errors: a Kustomization that won't apply
   or fails its health check after a merge, a failed HelmRelease, a source or image scan that
   can't fetch, image automation that can't push its bump. Info events (successful applies,
@@ -37,22 +41,23 @@ bootstrapped before the label existed run `kubectl apply -f infra/k8s/flux/self.
 
 The alerts most likely to matter:
 
-| Alert                                                                                             | Fires when                                                                                                                                     | After   |
-| ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| `KubePodCrashLooping`                                                                             | a container is in CrashLoopBackOff                                                                                                             | 5m      |
-| `KubeInitContainerCrashLooping`                                                                   | an initContainer is, like the backend's `migrate` step when Postgres stays unreachable (the step itself no longer posts that)                  | 5m      |
-| `ContainerOOMKilled`                                                                              | a container was restarted after running out of memory                                                                                          | at once |
-| `KubePodNotReady`                                                                                 | a pod stays Pending, Unknown or Failed: ImagePullBackOff, unschedulable, stuck in Init                                                         | 10m     |
-| `KubeContainerWaiting`                                                                            | a container stays waiting for any other reason                                                                                                 | 1h      |
-| `KubeDeploymentRolloutStuck`, `KubeDeploymentReplicasMismatch`, `KubeStatefulSetReplicasMismatch` | a rollout stops progressing or replicas stay unavailable                                                                                       | 15m     |
-| `KubeJobFailed`                                                                                   | a Job failed (the manual `db-migrate` Job also posts its own result, and keeps this firing until the daily Clear migration Jobs PR removes it) | 1m      |
-| `KubePersistentVolumeFillingUp`                                                                   | a PVC (Postgres, Prometheus, Grafana) is almost full, or will be within 4 days                                                                 | 1m / 1h |
-| `KubeNodeNotReady`                                                                                | the node is not ready                                                                                                                          | 15m     |
-| `TargetDown`                                                                                      | a scrape target, like the backend's `/metrics`, is unreachable                                                                                 | 10m     |
-| `BackendHighErrorRate`                                                                            | over 5% of backend requests in a namespace return a 5xx (health probes not counted)                                                            | 10m     |
-| `BackendHighThrottleRate`                                                                         | over 10% of backend requests in a namespace get a 429 (a rate limit or a shed password hash), at least 0.2 a second                            | 10m     |
-| `MailSendFailing`                                                                                 | 3 or more emails failed to send in a namespace within 15 minutes; skipped sends (no `MAIL_PASSWORD`) don't count                               | at once |
-| `CloudflareTunnelDown` (critical)                                                                 | prod's `cloudflared` has no ready pod on the cluster that holds the tunnel's marker, so `fmicodes.com` shows Cloudflare's error page           | 3m      |
+| Alert                                                                                             | Fires when                                                                                                                                                                                | After   |
+| ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `KubePodCrashLooping`                                                                             | a container is in CrashLoopBackOff                                                                                                                                                        | 5m      |
+| `KubeInitContainerCrashLooping`                                                                   | an initContainer is, like the backend's `migrate` step when Postgres stays unreachable (the step itself no longer posts that)                                                             | 5m      |
+| `ContainerOOMKilled`                                                                              | a container was restarted after running out of memory                                                                                                                                     | at once |
+| `KubePodNotReady`                                                                                 | a pod stays Pending, Unknown or Failed: ImagePullBackOff, unschedulable, stuck in Init                                                                                                    | 10m     |
+| `KubeContainerWaiting`                                                                            | a container stays waiting for any other reason                                                                                                                                            | 1h      |
+| `KubeDeploymentRolloutStuck`, `KubeDeploymentReplicasMismatch`, `KubeStatefulSetReplicasMismatch` | a rollout stops progressing or replicas stay unavailable                                                                                                                                  | 15m     |
+| `KubeJobFailed`                                                                                   | a Job failed (the manual `db-migrate` Job also posts its own result, and keeps this firing until the daily Clear migration Jobs PR removes it)                                            | 1m      |
+| `KubePersistentVolumeFillingUp`                                                                   | a PVC (Postgres, Prometheus, Grafana) is almost full, or will be within 4 days                                                                                                            | 1m / 1h |
+| `KubeNodeNotReady`                                                                                | the node is not ready                                                                                                                                                                     | 15m     |
+| `TargetDown`                                                                                      | a scrape target, like the backend's `/metrics` or prod's `cloudflared`, is unreachable                                                                                                    | 10m     |
+| `BackendHighErrorRate`                                                                            | over 5% of backend requests in a namespace return a 5xx (health probes not counted)                                                                                                       | 10m     |
+| `BackendHighThrottleRate`                                                                         | over 10% of backend requests in a namespace get a 429 (a rate limit or a shed password hash), at least 0.2 a second                                                                       | 10m     |
+| `MailSendFailing`                                                                                 | 3 or more emails failed to send in a namespace within 15 minutes; skipped sends (no `MAIL_PASSWORD`) don't count                                                                          | at once |
+| `CloudflareTunnelDown` (critical)                                                                 | prod's `cloudflared` has no ready pod on the cluster that holds the tunnel's marker, so `fmicodes.com` shows Cloudflare's error page                                                      | 3m      |
+| `SiteHighErrorRate` (critical)                                                                    | over 5% of the requests to `fmicodes.com` fail at the tunnel (a 5xx from the cluster, or no answer at all), at least 0.05 a second ([ADR-023](../adr/023-site-errors-from-the-tunnel.md)) | 5m      |
 
 The custom rules (`additionalPrometheusRulesMap` in `base/observability/helmrelease.yaml`) have
 promtool unit tests in `base/observability/tests/`. CI runs them; locally, with Docker running:
@@ -104,13 +109,19 @@ Not covered:
   cluster this can't be told apart from a deliberate stop
   ([#282](https://github.com/fss-fmi/fmi-codes-website-2026/issues/282)). The Secret lost on its
   own, with the marker still there, does fire it, and the next `deploy-ingress.sh` run warns.
-- **5xx answers Flask never produced.** `BackendHighErrorRate` counts only responses the
-  backend finished. A 502 or 504 from ingress-nginx (a worker stuck until Gunicorn's 120s
-  timeout) or a 503 with no ready pod is not in it. Partly covered elsewhere: when every
-  worker hangs, the scrape fails and `TargetDown` fires; with no ready pod,
-  `KubePodNotReady` and the replica alerts fire. The ingress controllers export no metrics
-  today, so there is no user-side 5xx rate. What to do about it is open for debate in
-  [issue #192](https://github.com/fss-fmi/fmi-codes-website-2026/issues/192).
+- **Staging's 5xx answers Flask never produced.** `BackendHighErrorRate` counts only responses
+  the backend finished. Gunicorn's 120 s timeout never ends a hung request thread (the `gthread`
+  worker's main loop keeps reporting in), so a request stuck on a Postgres lock waits until
+  ingress-nginx gives up: a 504 after 60 s for a POST or PATCH. A 502 from a pod that died
+  mid-request and a 503 with no ready pod are nginx's too. On prod `SiteHighErrorRate` counts
+  all of them at the tunnel ([ADR-023](../adr/023-site-errors-from-the-tunnel.md)); staging has
+  no tunnel, so there only `TargetDown` (every worker hung) and the pod and replica alerts (no
+  ready pod) cover part of it.
+- **A hung GET that ends as a slow success.** nginx retries a GET, PUT or DELETE that timed out
+  on another pod, so the visitor gets a 2xx after 60 s or more and no alert counts a failure.
+  The retry answers fast, so Flask's latency panels show the stuck request only once it
+  finishes on the first pod. When the retry hangs too, Cloudflare's 100 s cutoff ends it and
+  `SiteHighErrorRate` counts it.
 
 ## Setup
 

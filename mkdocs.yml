@@ -99,6 +99,7 @@ nav:
           - ADR-020 Main-only secret environments: adr/020-main-only-secret-environments.md
           - ADR-021 Monitoring reads no Secrets: adr/021-monitoring-reads-no-secrets.md
           - ADR-022 Official stateful images: adr/022-official-images-own-stateful-manifests.md
+          - ADR-023 Site errors from the tunnel: adr/023-site-errors-from-the-tunnel.md
   - Testing: testing.md
   - Deployment:
       - Release and Operations: deployment.md

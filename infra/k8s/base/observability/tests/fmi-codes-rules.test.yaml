@@ -291,3 +291,215 @@ tests:
               summary: 'Prod is unreachable: the Cloudflare Tunnel has no connection.'
               description: "No cloudflared pod in fmi-codes holds a connection to Cloudflare, so https://fmicodes.com shows Cloudflare's tunnel error page."
               runbook_url: https://fss-fmi.github.io/fmi-codes-website-2026/runbook/cloudflare/
+
+  # SiteHighErrorRate cases. rate() over a series that starts inside its window extrapolates
+  # less, so the first minutes of a series read low; the hold times below allow for that.
+
+  # 1 request in 10 answered 504 by the cluster, none failing in cloudflared: fires after the 5m hold.
+  - interval: 1m
+    input_series:
+      - series: 'cloudflared_tunnel_total_requests{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0+100x40'
+      - series: 'cloudflared_tunnel_response_by_code{namespace="fmi-codes", pod="cloudflared-a", status_code="200"}'
+        values: '0+90x40'
+      - series: 'cloudflared_tunnel_response_by_code{namespace="fmi-codes", pod="cloudflared-a", status_code="504"}'
+        values: '0+10x40'
+      - series: 'cloudflared_tunnel_request_errors{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: SiteHighErrorRate
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SiteHighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: fmi-codes
+            exp_annotations:
+              summary: Visitors to fmicodes.com are getting errors.
+              description: '10% of requests to https://fmicodes.com failed over the last 5 minutes: a 5xx from the cluster, or no answer at all.'
+              runbook_url: https://fss-fmi.github.io/fmi-codes-website-2026/runbook/event-day/#site-errors
+
+  # Requests cloudflared can't complete (the ingress unreachable), with no 5xx series at all yet.
+  - interval: 1m
+    input_series:
+      - series: 'cloudflared_tunnel_total_requests{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0+100x40'
+      - series: 'cloudflared_tunnel_response_by_code{namespace="fmi-codes", pod="cloudflared-a", status_code="200"}'
+        values: '0+92x40'
+      - series: 'cloudflared_tunnel_request_errors{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0+8x40'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: SiteHighErrorRate
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SiteHighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: fmi-codes
+            exp_annotations:
+              summary: Visitors to fmicodes.com are getting errors.
+              description: '8% of requests to https://fmicodes.com failed over the last 5 minutes: a 5xx from the cluster, or no answer at all.'
+              runbook_url: https://fss-fmi.github.io/fmi-codes-website-2026/runbook/event-day/#site-errors
+
+  # Both cloudflared pods count: 502s on one of them are 10% of the site's requests, not 20%.
+  - interval: 1m
+    input_series:
+      - series: 'cloudflared_tunnel_total_requests{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0+100x40'
+      - series: 'cloudflared_tunnel_total_requests{namespace="fmi-codes", pod="cloudflared-b"}'
+        values: '0+100x40'
+      - series: 'cloudflared_tunnel_response_by_code{namespace="fmi-codes", pod="cloudflared-a", status_code="502"}'
+        values: '0+20x40'
+      - series: 'cloudflared_tunnel_request_errors{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0x40'
+      - series: 'cloudflared_tunnel_request_errors{namespace="fmi-codes", pod="cloudflared-b"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: SiteHighErrorRate
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SiteHighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: fmi-codes
+            exp_annotations:
+              summary: Visitors to fmicodes.com are getting errors.
+              description: '10% of requests to https://fmicodes.com failed over the last 5 minutes: a 5xx from the cluster, or no answer at all.'
+              runbook_url: https://fss-fmi.github.io/fmi-codes-website-2026/runbook/event-day/#site-errors
+
+  # A healthy site, then 503s from the 10th minute: quiet, still holding at 16m, firing by 25m.
+  - interval: 1m
+    input_series:
+      - series: 'cloudflared_tunnel_total_requests{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0+100x40'
+      - series: 'cloudflared_tunnel_response_by_code{namespace="fmi-codes", pod="cloudflared-a", status_code="503"}'
+        values: '0x10 10+10x30'
+      - series: 'cloudflared_tunnel_request_errors{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SiteHighErrorRate
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: SiteHighErrorRate
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SiteHighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: fmi-codes
+            exp_annotations:
+              summary: Visitors to fmicodes.com are getting errors.
+              description: '10% of requests to https://fmicodes.com failed over the last 5 minutes: a 5xx from the cluster, or no answer at all.'
+              runbook_url: https://fss-fmi.github.io/fmi-codes-website-2026/runbook/event-day/#site-errors
+
+  # 3% of requests failing stays under the 5% share; once it climbs to 8% it fires.
+  - interval: 1m
+    input_series:
+      - series: 'cloudflared_tunnel_total_requests{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0+100x40'
+      - series: 'cloudflared_tunnel_response_by_code{namespace="fmi-codes", pod="cloudflared-a", status_code="500"}'
+        values: '0+3x15 53+8x24'
+      - series: 'cloudflared_tunnel_request_errors{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: SiteHighErrorRate
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SiteHighErrorRate
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SiteHighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: fmi-codes
+            exp_annotations:
+              summary: Visitors to fmicodes.com are getting errors.
+              description: '8% of requests to https://fmicodes.com failed over the last 5 minutes: a 5xx from the cluster, or no answer at all.'
+              runbook_url: https://fss-fmi.github.io/fmi-codes-website-2026/runbook/event-day/#site-errors
+
+  # A quiet hour: 10% of a trickle aborted, but 2 a minute is under the 0.05/s floor. Once the
+  # traffic picks up with the same share failing, it fires.
+  - interval: 1m
+    input_series:
+      - series: 'cloudflared_tunnel_total_requests{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0+20x15 400+100x24'
+      - series: 'cloudflared_tunnel_request_errors{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0+2x15 40+10x24'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SiteHighErrorRate
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SiteHighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: fmi-codes
+            exp_annotations:
+              summary: Visitors to fmicodes.com are getting errors.
+              description: '10% of requests to https://fmicodes.com failed over the last 5 minutes: a 5xx from the cluster, or no answer at all.'
+              runbook_url: https://fss-fmi.github.io/fmi-codes-website-2026/runbook/event-day/#site-errors
+
+  # Firing, then no traffic at all: 0/0 resolves it instead of holding the last share.
+  - interval: 1m
+    input_series:
+      - series: 'cloudflared_tunnel_total_requests{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0+100x15 1500x20'
+      - series: 'cloudflared_tunnel_response_by_code{namespace="fmi-codes", pod="cloudflared-a", status_code="504"}'
+        values: '0+10x15 150x20'
+      - series: 'cloudflared_tunnel_request_errors{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0x35'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SiteHighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: fmi-codes
+            exp_annotations:
+              summary: Visitors to fmicodes.com are getting errors.
+              description: '10% of requests to https://fmicodes.com failed over the last 5 minutes: a 5xx from the cluster, or no answer at all.'
+              runbook_url: https://fss-fmi.github.io/fmi-codes-website-2026/runbook/event-day/#site-errors
+      - eval_time: 25m
+        alertname: SiteHighErrorRate
+        exp_alerts: []
+
+  # Only prod's tunnel counts: a cloudflared in staging failing half its requests adds nothing.
+  - interval: 1m
+    input_series:
+      - series: 'cloudflared_tunnel_total_requests{namespace="fmi-codes-staging", pod="cloudflared-c"}'
+        values: '0+100x30'
+      - series: 'cloudflared_tunnel_response_by_code{namespace="fmi-codes-staging", pod="cloudflared-c", status_code="504"}'
+        values: '0+50x30'
+      - series: 'cloudflared_tunnel_request_errors{namespace="fmi-codes-staging", pod="cloudflared-c"}'
+        values: '0x30'
+      - series: 'cloudflared_tunnel_total_requests{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0+100x30'
+      - series: 'cloudflared_tunnel_response_by_code{namespace="fmi-codes", pod="cloudflared-a", status_code="504"}'
+        values: '0x10 10+10x20'
+      - series: 'cloudflared_tunnel_request_errors{namespace="fmi-codes", pod="cloudflared-a"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SiteHighErrorRate
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SiteHighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: fmi-codes
+            exp_annotations:
+              summary: Visitors to fmicodes.com are getting errors.
+              description: '10% of requests to https://fmicodes.com failed over the last 5 minutes: a 5xx from the cluster, or no answer at all.'
+              runbook_url: https://fss-fmi.github.io/fmi-codes-website-2026/runbook/event-day/#site-errors
