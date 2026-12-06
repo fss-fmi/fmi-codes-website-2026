@@ -20,6 +20,7 @@ TUNNEL_CONFIG = K8S / "overlays" / "prod" / "ingress" / "cloudflared-config.yaml
 PROD_INGRESS_KUSTOMIZATION = K8S / "overlays" / "prod" / "ingress" / "kustomization.yaml"
 TUNNEL_SECRET = K8S / "secrets" / "cloudflared-tunnel.enc.yaml"
 BASE_INGRESS = K8S / "base" / "ingress" / "ingress.yaml"
+CLOUDFLARED_MONITOR = K8S / "base" / "observability" / "monitors" / "cloudflared-podmonitor.yaml"
 DEPLOY_INGRESS = K8S / "scripts" / "deploy-ingress.sh"
 BOOTSTRAP_K3S = K8S / "scripts" / "bootstrap-k3s.sh"
 K3S_DEFAULT_POD_CIDR = "10.42.0.0/16"
@@ -94,6 +95,39 @@ def test_cloudflared_is_ready_only_while_connected_and_pinned():
     readiness = re.search(r"readinessProbe:\n +httpGet:\n +path: (\S+)\n +port: metrics", manifest)
     assert readiness and readiness[1] == "/ready"
     assert re.search(r"image: docker\.io/cloudflare/cloudflared:\d{4}\.\d+\.\d+$", manifest, re.M)
+
+
+def test_prometheus_scrapes_prods_cloudflared_pods():
+    """SiteHighErrorRate reads cloudflared's counters, so its PodMonitor must find the pods.
+
+    The operator watches only `monitoring` and ignores a monitor anywhere else without an error.
+    """
+    monitor = _read(CLOUDFLARED_MONITOR)
+    manifest = _read(CLOUDFLARED)
+    assert re.search(r"^kind: PodMonitor$", monitor, re.M)
+    assert re.search(r"^  namespace: monitoring$", monitor, re.M)
+    namespace = re.search(r"^metadata:\n(?:  .*\n)*?  namespace: (\S+)$", manifest, re.M)
+    assert namespace
+    targets = re.search(
+        r"^  namespaceSelector:\n    matchNames:\n((?:      - .*\n)+)", monitor, re.M
+    )
+    assert targets and targets[1] == f"      - {namespace[1]}\n"
+    selector = re.search(
+        r"^  selector:\n    matchLabels:\n      app\.kubernetes\.io/name: (\S+)$", monitor, re.M
+    )
+    assert selector
+    assert re.search(
+        rf"^      labels:\n(?:        .*\n)*?        app\.kubernetes\.io/name: {selector[1]}$",
+        manifest,
+        re.M,
+    ), "the selector must match the pod template's labels"
+    endpoint = re.search(
+        r"^  podMetricsEndpoints:\n    - port: (\S+)\n      path: /metrics$", monitor, re.M
+    )
+    assert endpoint
+    assert re.search(rf"- name: {endpoint[1]}\n +containerPort: \d+$", manifest, re.M)
+    kustomization = _read(CLOUDFLARED_MONITOR.parent / "kustomization.yaml")
+    assert re.search(rf"^  - {re.escape(CLOUDFLARED_MONITOR.name)}$", kustomization, re.M)
 
 
 def test_a_cloudflared_rollout_keeps_every_pod_ready():

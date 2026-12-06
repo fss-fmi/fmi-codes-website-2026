@@ -28,6 +28,12 @@ the Secret from an earlier run keeps serving, gets the marker and the script war
 the marker but no Secret pages, and the script warns that it lost the Secret. The tunnel itself, its DNS
 record and the Cloudflare settings are made once ([Set up the tunnel](#set-up-the-tunnel)).
 
+Prometheus scrapes each `cloudflared` pod's request counters on its `metrics` port (the
+`cloudflared` PodMonitor in `monitoring`), and `SiteHighErrorRate` pages when over 5% of the
+requests to `fmicodes.com` fail at the tunnel ([Cluster alerts](alerts.md),
+[ADR-023](../adr/023-site-errors-from-the-tunnel.md)). A pod still waiting for the Secret has no
+address, so a cluster that doesn't serve the tunnel has no target and posts no `TargetDown`.
+
 Cloudflare terminates TLS and sends http to https at its edge, so the Ingress has no TLS block
 and `ssl-redirect` is off. Cloudflare puts the visitor's address in `CF-Connecting-IP`, and prod's
 controller runs with `enable-real-ip`, `forwarded-for-header: CF-Connecting-IP` and

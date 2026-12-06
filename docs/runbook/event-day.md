@@ -135,11 +135,11 @@ Anything here that restarts something is done now, not on the day.
 
 One person can hold several roles; every role has a name next to it before the day.
 
-| Role            | Watches                                                                                                                                                                                            | Acts                                                         |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| Mission Control | Mission Control (logged in, **SITE** tab open), `#event-feed-prod`, the REGISTRATION tab's slots and queue                                                                                         | Closes and reopens registration, nothing else                |
-| Dashboard       | Grafana **FMI Codes → FMI Production**: request rate, latency, 5xx share, 429s by route, register and login p95, hash sheds, backend CPU and throttling, pods ready and restarts, emails, node CPU | Calls a threshold out to the other two                       |
-| Cluster         | `#cluster-alerts-prod` and a terminal on the cluster machine: the pods and Postgres connections (below)                                                                                            | Runs the levers on the cluster ([When to act](#when-to-act)) |
+| Role            | Watches                                                                                                                                                                                                            | Acts                                                         |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------ |
+| Mission Control | Mission Control (logged in, **SITE** tab open), `#event-feed-prod`, the REGISTRATION tab's slots and queue                                                                                                         | Closes and reopens registration, nothing else                |
+| Dashboard       | Grafana **FMI Codes → FMI Production**: request rate, latency, 5xx share, site 5xx share, 429s by route, register and login p95, hash sheds, backend CPU and throttling, pods ready and restarts, emails, node CPU | Calls a threshold out to the other two                       |
+| Cluster         | `#cluster-alerts-prod` and a terminal on the cluster machine: the pods and Postgres connections (below)                                                                                                            | Runs the levers on the cluster ([When to act](#when-to-act)) |
 
 The cluster machine needs two terminals, each with `NS` and `db` defined first (top of this
 page), since the first command never returns:
@@ -170,9 +170,12 @@ Reading the panels:
 - **Register and Login p95** is interpolated from the latency buckets, which step from 2.5 s
   to 5 s, so a value between them is an estimate.
 - **5xx Share** has a 2-minute line for the threshold below and the 5-minute one
-  `BackendHighErrorRate` uses. Both count only answers Flask finished: a 502 or 504 from
-  ingress-nginx (a worker stuck until Gunicorn's 120 s timeout) is in neither
-  ([Not covered](alerts.md#cluster-alerts)). A climbing p95 with flat 5xx can be that.
+  `BackendHighErrorRate` uses. Both count only answers Flask finished: a 504 from ingress-nginx
+  for a request stuck past its 60 s (Gunicorn's timeout never ends a hung request thread) is in
+  neither. **Site 5xx Share (at the tunnel)** next to it counts every request to
+  `fmicodes.com`, those 504s included, plus requests that got no answer at all; its 5-minute
+  line is what `SiteHighErrorRate` pages on. The site share climbing while Flask's stays flat
+  points at requests stuck behind the backend ([Site errors](#site-errors)).
 - **Backend Pods Ready** lags: readiness drops a pod only after 2 minutes of failed probes.
 - **Node CPU Busy** has one line per machine, each its whole CPU with staging and monitoring
   included.
@@ -207,13 +210,15 @@ Agreed before the event (#223). Signals are on **FMI Production** unless they sa
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **Register and Login p95**                           | over 3 s for 5 minutes, with **Password Hash Sheds** steady and **Node CPU Busy** under 70% | [Scale the backend](#scale-the-backend) from 4 to 6 pods                                                                                                                       |
 | **5xx Share** (2m line)                              | over 5% for 2 minutes                                                                       | [Read the logs](#read-the-logs). A bug or a database fault: [close registration](#close-registration)                                                                          |
+| **Site 5xx Share (at the tunnel)** (2m line)         | over 5% for 2 minutes                                                                       | [Site errors](#site-errors)                                                                                                                                                    |
 | **429s by Route** on register or login, beyond sheds | steady                                                                                      | Nothing live: the address limit can only change with a rollout. The SPA retries after `Retry-After`. Note it for the next event                                                |
 | **Backend Pods Ready and Restarts**                  | 2 or more pods unready or restarting                                                        | [Close registration](#close-registration), fix, reopen                                                                                                                         |
 | Postgres connections (the loop)                      | over 220                                                                                    | No rollout of any kind. If the lock waiters keep climbing, [close registration](#close-registration): it stops new accounts, but people already registered keep changing teams |
 
-`BackendHighErrorRate` (5xx over 5% for 10 minutes) and `BackendHighThrottleRate` (over 10% of
-requests answered 429 for 10 minutes) post to `#cluster-alerts-prod` as well, but the
-thresholds above act sooner.
+`SiteHighErrorRate` (critical: over 5% of the site's requests failing for 5 minutes, at least
+0.05 a second), `BackendHighErrorRate` (5xx over 5% for 10 minutes, muted while the site alert
+fires) and `BackendHighThrottleRate` (over 10% of requests answered 429 for 10 minutes) post
+to `#cluster-alerts-prod` as well, but the thresholds above act sooner.
 
 ### Scale the backend
 
@@ -267,6 +272,34 @@ kubectl -n $NS logs -l app.kubernetes.io/name=fmi-codes-backend -c backend --sin
 
 `connection pool exhausted` or `connection to server ... failed` point at Postgres (the loop
 above); the same error on every request of one route points at a bug.
+
+### Site errors
+
+`SiteHighErrorRate` in `#cluster-alerts-prod`, or **Site 5xx Share (at the tunnel)** over 5%:
+visitors are getting errors, which Flask's **5xx Share** may not show
+([ADR-023](../adr/023-site-errors-from-the-tunnel.md)). Find out who answered them:
+
+```bash
+kubectl -n $NS get pods -l app.kubernetes.io/name=fmi-codes-backend   # ready, restarting?
+kubectl -n ingress-nginx logs deploy/ingress-nginx-controller --since=10m |
+  grep -E '" 50[234] ' | tail -20                                      # nginx's 502, 503, 504 and their routes
+kubectl -n $NS logs -l app.kubernetes.io/name=cloudflared --since=10m --prefix --tail=-1 |
+  grep -i error | tail -20
+```
+
+- **504s on POST routes** (register, team changes) with Flask's share flat: requests stuck
+  past nginx's 60 s, most likely queued on the registration lock. The loop's lock waiters
+  climbing confirms it: [close registration](#close-registration) to stop new accounts, then
+  [read the logs](#read-the-logs) for a slow query.
+- **502s or 503s**: backend pods died mid-request or none is ready. **Backend Pods Ready and
+  Restarts** and [Read the logs](#read-the-logs) say why.
+- **No 5xx in nginx's log, errors in cloudflared's**: requests that never got an answer.
+  Errors reaching the origin mean ingress-nginx itself is down
+  (`kubectl -n ingress-nginx get pods`). Only cancelled requests mean visitors gave up or hit
+  Cloudflare's 100 s cutoff, usually on a slow site: check **Register and Login p95**.
+
+A hung GET that nginx retried onto a healthy pod reaches the visitor as a slow success, so it
+is in neither share ([Not covered](alerts.md#cluster-alerts)).
 
 ## After the matching is confirmed
 

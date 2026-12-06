@@ -165,7 +165,8 @@ Flux Relay secret $FLUX_RELAY_STATUS;
 Tailscale OAuth secret $TAILSCALE_STATUS.
 
 Flux installs kube-prometheus-stack and the Tailscale operator and reconciles the
-ServiceMonitor and the tailnet Ingresses of Grafana and staging. Watch progress:
+backend ServiceMonitor, the cloudflared PodMonitor and the tailnet Ingresses of Grafana and
+staging. Watch progress:
   flux get helmreleases -n flux-system
   flux get kustomizations -n flux-system
   kubectl -n $MONITORING_NS get ingress grafana              # ADDRESS = Grafana's tailnet URL

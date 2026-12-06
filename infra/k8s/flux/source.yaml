@@ -143,7 +143,8 @@ spec:
   sourceRef:
     kind: GitRepository
     name: fmi-codes
-  # One ServiceMonitor scrapes both app namespaces; it needs the CRDs the kps chart installs.
+  # The backend ServiceMonitor (both app namespaces) and the cloudflared PodMonitor (prod); they
+  # need the CRDs the kps chart installs.
   path: ./infra/k8s/base/observability/monitors
   prune: true
   wait: true
