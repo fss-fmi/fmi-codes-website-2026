@@ -169,7 +169,7 @@ roll_and_check() {
   wait_for 120 "the roll left a replica unlinked, chained or unknown around $new" cluster_settled "$new"
   for pod in "${NODES[@]}"; do
     # The old sentinel's log, then the new one's: each pod has one of them up at the switch.
-    sentinel_log="$(awk -v since="$since" 'substr($1, 1, 19) "Z" >= since' "$logs/$pod"
+    sentinel_log="$(stateful_log_since "$logs/$pod" "$since"
       kubectl -n "$NS" logs "$pod" -c sentinel --since-time="$since")"
     grep -q '+switch-master' <<< "$sentinel_log" || die "the sentinel in $pod never switched masters in the roll"
     ! grep -q "+odown master $MASTER_SET" <<< "$sentinel_log" \

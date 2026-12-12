@@ -816,6 +816,33 @@ def test_the_scripts_read_what_the_manifests_say(env):
         assert '. "$SCRIPT_DIR/lib/stateful.sh"' in _read(script_path), script_path.name
 
 
+@needs_bash
+def test_the_roll_check_cuts_its_saved_logs_by_time_not_text(tmp_path):
+    """kubectl logs --timestamps stamps in the node's own UTC offset, so a log saved before a
+    roll is cut at the roll's start (UTC) by comparing times. Compared as text, a +02:00 line
+    from before the cut sorts after it and an earlier roll's events would count."""
+    log = tmp_path / "sentinel.log"
+    log.write_text(
+        "2026-12-13T01:45:37.900000000+02:00 # +switch-master from an earlier roll\n"
+        "2026-12-13T01:45:38.100000000+02:00 # +sdown slave in this roll\n"
+        "2026-12-12T23:45:37.999999999Z # a line just before the roll\n"
+        "2026-12-12T23:45:39.000000000Z # +switch-master in this roll\n",
+        newline="\n",
+    )
+    result = subprocess.run(
+        ["bash", "-c", '. "$1"; stateful_log_since "$2" "$3"', "_", str(STATEFUL_LIB), str(log)]
+        + ["2026-12-12T23:45:38Z"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        "# +sdown slave in this roll",
+        "# +switch-master in this roll",
+    ]
+    assert "stateful_log_since" in _read(SCRIPTS / "test-stateful.sh")
+
+
 KUBECTL_STUB = """#!/usr/bin/env bash
 printf 'kubectl %s\\n' "$*" >> "$FAKE_LOG"
 case "$*" in
