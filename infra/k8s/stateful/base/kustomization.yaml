@@ -13,6 +13,7 @@ configMapGenerator:
     files:
       - lib.sh=redis-lib.sh
       - redis-start.sh
+      - redis-started.sh
       - sentinel-start.sh
       - redis-prestop.sh
       - sentinel-prestop.sh

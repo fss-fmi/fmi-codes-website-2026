@@ -8,7 +8,8 @@ set -u
 . /scripts/lib.sh
 
 started=$(date +%s)
-deadline=$((started + HANDOVER_WAIT_S))
+# redis-prestop.sh's wait plus its last pass, so a handed-over it writes at the very end is read.
+deadline=$((started + HANDOVER_WAIT_S + 2 * LOCAL_TIMEOUT_S + 1))
 while [ "$(date +%s)" -lt "$deadline" ]; do
   case "$(cat "$HANDOVER_STATE" 2>/dev/null)" in
     handed-over)

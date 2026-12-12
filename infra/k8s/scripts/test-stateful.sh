@@ -18,6 +18,8 @@ K8S_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$K8S_DIR/../.." && pwd)"
 # shellcheck source=lib/stateful.sh
 . "$SCRIPT_DIR/lib/stateful.sh"
+# shellcheck source=lib/rollout.sh
+. "$SCRIPT_DIR/lib/rollout.sh"
 OVERLAY="$(stateful_overlay "$K8S_DIR" "$ENV")"
 NS="$(stateful_namespace "$OVERLAY")"
 DB="$(stateful_db_setting "$OVERLAY" APP_DB_NAME)"
@@ -142,8 +144,7 @@ roll_and_check() {
   local old="$1" key="stateful-ci:roll-$1" since new pod sentinel_log
   write_via_sentinel "$old" "$key" 2 || die "a write before rolling with $old as master failed"
   since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  kubectl -n "$NS" rollout restart statefulset/redis-node >/dev/null
-  kubectl -n "$NS" rollout status statefulset/redis-node --timeout="${READY_TIMEOUT}s" >/dev/null
+  rollout_restart "$NS" statefulset/redis-node "$READY_TIMEOUT" >/dev/null
   wait_for 60 "no node took over from $old in the roll" failed_over_from "$old" "${NODES[@]}"
   new="$(named_master "$old")"
   new="${new%%.*}"

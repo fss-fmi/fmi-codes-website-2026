@@ -2,9 +2,10 @@
 
 Text-only reads of infra/k8s/stateful (CI's unit job has no YAML parser), the bash library that
 deploy-stateful.sh and rotate-datastore-password.sh read those manifests through, both scripts
-with kubectl and helm stubbed, and the Redis master's preStop handover with redis-cli stubbed.
-The live behaviour (init, auth, failover, handover, password rotation) is checked on a k3d
-cluster by CI's Stateful tier job.
+with kubectl and helm stubbed, and the Redis pods' scripts with redis-cli stubbed: the master's
+preStop handover, the sentinel's wait for it and the startupProbe that holds a replica back
+until it is linked. The live behaviour (init, auth, failover, handover, rolling restarts,
+password rotation) is checked on a k3d cluster by CI's Stateful tier job.
 """
 
 import os
@@ -207,7 +208,9 @@ REDIS_SHUTDOWN_TIMEOUT_S = 10
 def test_a_stopping_master_hands_over_within_the_grace_period():
     """Both containers run a handover preStop and share its state, and the pod outlives each
     hook's worst case (its wait, a last loop pass of local calls, then Redis's own shutdown or
-    the sentinel's hello wait), or the kubelet kills it halfway through."""
+    the sentinel's hello wait), or the kubelet kills it halfway through. The sentinel's hook
+    waits out the redis one's last pass, then makes one of its own; the last handover ask starts
+    before the cutoff and ends before the wait does."""
     sts = base_document(REDIS, "StatefulSet", "redis-node")
     kustomization = _read(BASE / "kustomization.yaml")
     state_dir = str(PurePosixPath(_lib_value("HANDOVER_STATE")).parent)
@@ -226,29 +229,50 @@ def test_a_stopping_master_hands_over_within_the_grace_period():
     grace = re.search(r"^      terminationGracePeriodSeconds: (\d+)$", sts, re.M)
     assert grace
     wait, local = _lib_seconds("HANDOVER_WAIT_S"), _lib_seconds("LOCAL_TIMEOUT_S")
+    assert 2 * local < _lib_seconds("HANDOVER_ASK_CUTOFF_S") < wait
     redis_worst = wait + 2 * local + 1 + REDIS_SHUTDOWN_TIMEOUT_S
-    sentinel_worst = wait + local + 1 + _lib_seconds("HELLO_WAIT_S")
+    sentinel_worst = (wait + 2 * local + 1) + local + 1 + _lib_seconds("HELLO_WAIT_S")
     assert int(grace[1]) >= max(redis_worst, sentinel_worst)
 
 
-# Answers get-master-addr-by-name from FAKE_ANSWERS, one comma-separated entry per call (the last
-# repeats): self, nodeN or empty (no answer).
+# FAKE_ANSWERS, FAKE_INFO and FAKE_FAILOVER are comma-separated, one entry per call of their
+# command (the last repeats). get-master-addr-by-name: self, nodeN or empty (no answer). INFO
+# replication, in CRLF lines as Redis sends them: alone (a master with no replica), syncing (its
+# replica in its initial sync), online (its replica online), linked or unlinked (a replica with
+# its link up or down), anything else no answer.
 REDIS_CLI_STUB = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$FAKE_LOG"
+# $1 the answers, $2 a pattern matching the logged calls of this command
+pick() {
+  IFS=, read -r -a answers <<< "$1,"
+  n=$(grep -c -- "$2" "$FAKE_LOG")
+  [ "$n" -le "${#answers[@]}" ] || n=${#answers[@]}
+  printf '%s' "${answers[$((n - 1))]}"
+}
+replica=slave0:ip=redis-node-1.redis-headless.ns.svc.cluster.local,port=6379
 case "$*" in
   role) printf '%s\\n' "$FAKE_ROLE" 0 ;;
   ping) echo "$FAKE_PING" ;;
-  *"sentinel get-master-addr-by-name"*)
-    IFS=, read -r -a answers <<< "$FAKE_ANSWERS,"
-    n=$(grep -c get-master-addr-by-name "$FAKE_LOG")
-    [ "$n" -le "${#answers[@]}" ] || n=${#answers[@]}
-    case "${answers[$((n - 1))]}" in
-      self) printf '%s\\n6379\\n' "$POD_NAME.redis-headless.$POD_NAMESPACE.svc.cluster.local" ;;
-      node*) printf 'redis-node-%s.redis-headless.%s.svc.cluster.local\\n6379\\n' \\
-        "${answers[$((n - 1))]#node}" "$POD_NAMESPACE" ;;
+  "info replication")
+    case "$(pick "$FAKE_INFO" '^info replication$')" in
+      alone) printf '# Replication\\r\\nrole:master\\r\\nconnected_slaves:0\\r\\n' ;;
+      syncing) printf '# Replication\\r\\nrole:master\\r\\nconnected_slaves:1\\r\\n%s\\r\\n' \\
+        "$replica,state=wait_bgsave,offset=0,lag=0" ;;
+      online) printf '# Replication\\r\\nrole:master\\r\\nconnected_slaves:1\\r\\n%s\\r\\n' \\
+        "$replica,state=online,offset=42,lag=0" ;;
+      linked) printf '# Replication\\r\\nrole:slave\\r\\nmaster_link_status:up\\r\\n' ;;
+      unlinked) printf '# Replication\\r\\nrole:slave\\r\\nmaster_link_status:down\\r\\n' ;;
       *) exit 1 ;;
     esac ;;
-  *"sentinel failover"*) echo "$FAKE_FAILOVER" ;;
+  *"sentinel get-master-addr-by-name"*)
+    answer="$(pick "$FAKE_ANSWERS" get-master-addr-by-name)"
+    case "$answer" in
+      self) printf '%s\\n6379\\n' "$POD_NAME.redis-headless.$POD_NAMESPACE.svc.cluster.local" ;;
+      node*) printf 'redis-node-%s.redis-headless.%s.svc.cluster.local\\n6379\\n' \\
+        "${answer#node}" "$POD_NAMESPACE" ;;
+      *) exit 1 ;;
+    esac ;;
+  *"sentinel failover"*) pick "$FAKE_FAILOVER" 'sentinel failover'; echo ;;
   *"sentinel master"*) printf 'name\\nmymaster\\nflags\\n%s\\n' "$FAKE_FLAGS" ;;
   *) echo OK ;;
 esac
@@ -256,9 +280,12 @@ esac
 
 ROLE = "role"
 ASK = "-p 26379 sentinel get-master-addr-by-name mymaster"
+INFO = "info replication"
 FAILOVER = "-p 26379 sentinel failover mymaster"
 FLAGS = "-p 26379 sentinel master mymaster"
 IN_PROGRESS = "master,failover_in_progress"
+# redis-cli prints an error reply without its leading "-" when it doesn't write to a terminal.
+REFUSED = "NOGOODSLAVE No suitable replica to promote"
 
 needs_redis_scripts = pytest.mark.skipif(
     sys.platform == "win32" or shutil.which("timeout") is None,
@@ -266,18 +293,21 @@ needs_redis_scripts = pytest.mark.skipif(
 )
 
 
-def _run_redis_script(tmp_path, name, replace=(), **fake):
-    """Runs one of the Redis pods' scripts with redis-cli stubbed, POD_NAME redis-node-0 and
-    the shared handover state in tmp_path. Returns the result, the redis-cli calls and the
-    state file's contents."""
+def _run_redis_script(tmp_path, name, replace=(), lib=None, **fake):
+    """Runs one of the Redis pods' scripts with redis-cli stubbed, POD_NAME redis-node-0, the
+    shared handover state in tmp_path and redis-lib.sh's values overridden by *lib*. Returns
+    the result, the redis-cli calls and the state file's contents."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     stub = bin_dir / "redis-cli"
     stub.write_text(REDIS_CLI_STUB, newline="\n")
     stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
     state = tmp_path / "state"
-    lib = _read(REDIS_LIB).replace(_lib_value("HANDOVER_STATE"), str(state))
-    (tmp_path / "lib.sh").write_text(lib, newline="\n")
+    lib_text = _read(REDIS_LIB).replace(_lib_value("HANDOVER_STATE"), str(state))
+    for key, value in (lib or {}).items():
+        lib_text, count = re.subn(rf"^{key}=\S+$", f"{key}={value}", lib_text, flags=re.M)
+        assert count == 1, key
+    (tmp_path / "lib.sh").write_text(lib_text, newline="\n")
     text = _read(BASE / name).replace("/scripts/lib.sh", str(tmp_path / "lib.sh"))
     for old, new in replace:
         text = text.replace(old, new)
@@ -286,6 +316,7 @@ def _run_redis_script(tmp_path, name, replace=(), **fake):
     log = tmp_path / "calls.log"
     log.write_text("")
     env = {"FAKE_ROLE": "master", "FAKE_ANSWERS": "self", "FAKE_FAILOVER": "OK"}
+    env |= {"FAKE_INFO": "online"}
     env |= {"FAKE_FLAGS": IN_PROGRESS, "FAKE_PING": "PONG"}
     env |= {f"FAKE_{key.upper()}": value for key, value in fake.items()}
     result = subprocess.run(
@@ -313,25 +344,77 @@ def _run_redis_script(tmp_path, name, replace=(), **fake):
     [
         ({"role": "slave"}, [ROLE], "done"),
         ({"answers": "node1"}, [ROLE, ASK], "done"),
+        ({"info": "alone"}, [ROLE, ASK, INFO], "done"),
         (
-            {"failover": "NOGOODSLAVE No suitable replica to promote"},
-            [ROLE, ASK, FAILOVER],
-            "done",
+            {"answers": "self,self,node1"},
+            [ROLE, ASK, INFO, FAILOVER, FLAGS, ASK, FLAGS, ASK],
+            None,
         ),
-        ({"answers": "self,self,node1"}, [ROLE, ASK, FAILOVER, FLAGS, ASK, FLAGS, ASK], None),
-        ({"answers": "self,,node1"}, [ROLE, ASK, FAILOVER, FLAGS, ASK, FLAGS, ASK], None),
-        ({"flags": "master"}, [ROLE, ASK, FAILOVER, FLAGS, ASK], "done"),
+        ({"answers": "self,,node1"}, [ROLE, ASK, INFO, FAILOVER, FLAGS, ASK, FLAGS, ASK], None),
+        ({"flags": "master"}, [ROLE, ASK, INFO, FAILOVER, FLAGS, ASK], "done"),
+        (
+            {"info": "syncing,online", "answers": "self,self,node1"},
+            [ROLE, ASK, INFO, INFO, FAILOVER, FLAGS, ASK, FLAGS, ASK],
+            None,
+        ),
+        (
+            {"failover": f"{REFUSED},OK", "answers": "self,self,node1"},
+            [ROLE, ASK, INFO, FAILOVER, INFO, FAILOVER, FLAGS, ASK, FLAGS, ASK],
+            None,
+        ),
+        (
+            {"failover": "INPROG Failover already in progress", "answers": "self,self,node1"},
+            [ROLE, ASK, INFO, FAILOVER, FLAGS, ASK, FLAGS, ASK],
+            None,
+        ),
     ],
-    ids=["replica", "sentinel-names-another", "no-replica", "handover", "no-answer", "aborted"],
+    ids=[
+        "replica",
+        "sentinel-names-another",
+        "no-replica",
+        "handover",
+        "no-answer",
+        "aborted",
+        "replica-online-later",
+        "refused-then-ok",
+        "in-progress",
+    ],
 )
 def test_the_redis_prestop_hands_a_master_over(tmp_path, fake, calls, state):
-    """A replica or a refused failover returns at once; a master has its sentinel fail over and
-    returns once the sentinel names another node, asking again when it doesn't answer, or once
-    the failover is aborted. No write pause: it would stall the other sentinels' PINGs."""
+    """A replica, or a master with no replica connected, returns at once. A master asks its
+    sentinel for a failover once a replica is online, asking again each second while it is
+    refused, and returns once the sentinel names another node, asking again when it doesn't
+    answer, or once the failover is aborted. A failover already in progress is waited on the
+    same way. No write pause: it would stall the other sentinels' PINGs."""
     result, made, written = _run_redis_script(tmp_path, "redis-prestop.sh", **fake)
     assert result.returncode == 0, result.stderr
     assert made == calls
     assert written == (state or "handed-over")
+
+
+@needs_redis_scripts
+@pytest.mark.parametrize(
+    "fake", [{"failover": REFUSED}, {"info": "none"}], ids=["refused", "no-info"]
+)
+def test_the_redis_prestop_stops_asking_before_the_wait_ends(tmp_path, fake):
+    """Asked each second until HANDOVER_ASK_CUTOFF_S before the handover wait ends, then
+    given up: an OK any later could leave this pod's sentinel stopping mid-failover."""
+    window = 3
+    wait = _lib_seconds("HANDOVER_ASK_CUTOFF_S") + window
+    began = time.monotonic()
+    result, made, written = _run_redis_script(
+        tmp_path, "redis-prestop.sh", lib={"HANDOVER_WAIT_S": wait}, **fake
+    )
+    elapsed = time.monotonic() - began
+    assert result.returncode == 0, result.stderr
+    assert written == "done"
+    assert made[:2] == [ROLE, ASK]
+    asks = made[2:]
+    assert asks.count(INFO) >= 2
+    expected = [INFO, FAILOVER] if "failover" in fake else [INFO]
+    assert asks == expected * asks.count(INFO)
+    # The hook counts whole seconds of `date +%s`, so its window can end up to 1 s early.
+    assert window - 1 <= elapsed < window + 2
 
 
 @needs_redis_scripts
@@ -342,18 +425,29 @@ def test_the_redis_prestop_hands_a_master_over(tmp_path, fake, calls, state):
         ("started", "Could not connect", True, None),
         ("handed-over", "PONG", False, "HELLO_WAIT_S"),
         (None, "PONG", True, "LOCAL_TIMEOUT_S"),
+        ("started", "PONG", True, "LAST_PASS"),
     ],
-    ids=["no-handover", "redis-stopped", "handed-over", "only-the-sentinel-stops"],
+    ids=[
+        "no-handover",
+        "redis-stopped",
+        "handed-over",
+        "only-the-sentinel-stops",
+        "handover-never-ends",
+    ],
 )
 def test_the_sentinel_prestop_waits_out_the_handover(tmp_path, state, ping, pings, wait):
     """It waits HELLO_WAIT_S after a handover, returns at once when there is none or Redis has
-    stopped, and after 2 x LOCAL_TIMEOUT_S when no redis-prestop.sh is running at all."""
+    stopped, and after 2 x LOCAL_TIMEOUT_S when no redis-prestop.sh is running at all. A
+    handover still running keeps it up until redis-prestop.sh's wait and its last pass are
+    over, so an outcome written at the very end is still read (HANDOVER_WAIT_S cut to 1 s)."""
     if state:
         (tmp_path / "state").write_text(state + "\n")
     local = _lib_seconds("LOCAL_TIMEOUT_S")
     least = {None: 0, "HELLO_WAIT_S": _lib_seconds("HELLO_WAIT_S"), "LOCAL_TIMEOUT_S": 2 * local}
+    least["LAST_PASS"] = 1 + 2 * local + 1
+    lib = {"HANDOVER_WAIT_S": 1} if wait == "LAST_PASS" else None
     began = time.monotonic()
-    result, made, _ = _run_redis_script(tmp_path, "sentinel-prestop.sh", ping=ping)
+    result, made, _ = _run_redis_script(tmp_path, "sentinel-prestop.sh", lib=lib, ping=ping)
     elapsed = time.monotonic() - began
     assert result.returncode == 0, result.stderr
     if pings:
@@ -362,6 +456,41 @@ def test_the_sentinel_prestop_waits_out_the_handover(tmp_path, state, ping, ping
         assert made == []
     # The hook counts whole seconds of `date +%s`, so its waits can end up to 1 s early.
     assert least[wait] - 1 <= elapsed < least[wait] + 2 * local
+
+
+@needs_redis_scripts
+@pytest.mark.parametrize(
+    ("info", "started"),
+    [("alone", True), ("online", True), ("linked", True), ("unlinked", False), ("none", False)],
+    ids=["master", "master-with-a-replica", "linked-replica", "syncing-replica", "no-answer"],
+)
+def test_the_startup_probe_passes_a_replica_only_once_linked(tmp_path, info, started):
+    """A master passes at once and a replica once its link is up; one still syncing, or no
+    answer, fails. The stub's INFO lines end in CRLF, as Redis's do."""
+    result, made, _ = _run_redis_script(tmp_path, "redis-started.sh", info=info)
+    assert result.returncode == (0 if started else 1), result.stderr
+    assert made == [INFO]
+
+
+def test_a_roll_waits_for_each_redis_replica_to_link():
+    """The redis container isn't started until redis-started.sh passes, within a budget long
+    enough for a full resync (then the kubelet restarts it), and each call inside it gives up
+    before the probe's own timeout. minReadySeconds is asserted next to OrderedReady, in
+    test_the_headless_services_carry_the_pod_hostnames."""
+    sts = base_document(REDIS, "StatefulSet", "redis-node")
+    block = re.search(r"^        - name: redis\n((?:          .*\n)+)", sts, re.M)
+    assert block
+    probe = re.search(
+        r"^          startupProbe:\n            exec:\n"
+        r'              command: \["/scripts/redis-started\.sh"\]\n((?:            .*\n)+)',
+        block[1],
+        re.M,
+    )
+    assert probe, "the redis container's startupProbe doesn't run redis-started.sh"
+    settings = {key: int(value) for key, value in re.findall(r"^ +(\w+): (\d+)$", probe[1], re.M)}
+    assert settings["periodSeconds"] * settings["failureThreshold"] >= 120
+    assert settings["timeoutSeconds"] > _lib_seconds("LOCAL_TIMEOUT_S")
+    assert "      - redis-started.sh\n" in _read(BASE / "kustomization.yaml")
 
 
 GETENT_STUB = """#!/usr/bin/env bash
@@ -435,6 +564,9 @@ def test_the_headless_services_carry_the_pod_hostnames():
     redis = base_document(REDIS, "StatefulSet", "redis-node")
     assert re.search(r"^  serviceName: redis-headless$", redis, re.M)
     assert re.search(r"^  podManagementPolicy: OrderedReady$", redis, re.M)
+    # Only under OrderedReady does a roll wait minReadySeconds after each pod (#359).
+    ready = re.search(r"^  minReadySeconds: (\d+)$", redis, re.M)
+    assert ready and int(ready[1]) >= 20
     for path, name in ((POSTGRES, "postgres-hl"), (REDIS, "redis-headless")):
         service = base_document(path, "Service", name)
         assert re.search(r"^  clusterIP: None$", service, re.M), name
