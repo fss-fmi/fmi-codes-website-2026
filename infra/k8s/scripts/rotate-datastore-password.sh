@@ -248,8 +248,8 @@ rotate_redis() {
   done
   [ "$masters" = "1" ] || die "expected exactly one Redis master, found $masters."
 
-  # Ready only means a replica answers PING: the master holds a full resync back
-  # for repl-diskless-sync-delay (5 s) to batch replicas, so the link comes later.
+  # A replica is Ready only once linked (redis-started.sh, the startupProbe), so this
+  # only double-checks the link, with the new password.
   for pod in $replica_pods; do
     ready=false
     for _ in $(seq 1 30); do

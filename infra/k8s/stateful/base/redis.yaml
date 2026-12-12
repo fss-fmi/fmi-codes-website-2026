@@ -10,8 +10,13 @@ metadata:
 spec:
   replicas: 3
   serviceName: redis-headless
-  # After a full stop redis-node-0 starts first and, with no sentinel to ask, as master.
+  # After a full stop redis-node-0 starts first and, with no sentinel to ask, as master. A roll
+  # also waits for each pod to be Available before it stops the next, which minReadySeconds needs.
   podManagementPolicy: OrderedReady
+  # Two of Sentinel's 10 s INFO periods, so every sentinel, a just-restarted one too, lists a
+  # linked replica before the next pod stops. A replica a sentinel doesn't know is never
+  # re-pointed in a failover and can stay chained behind another one (#359).
+  minReadySeconds: 20
   selector:
     matchLabels:
       app.kubernetes.io/name: redis
@@ -61,6 +66,14 @@ spec:
           ports:
             - name: tcp-redis
               containerPort: 6379
+          # A replica isn't started until it is linked to its master. After 5 min the kubelet
+          # restarts the container, and redis-start.sh asks the sentinels for the master again.
+          startupProbe:
+            exec:
+              command: ["/scripts/redis-started.sh"]
+            periodSeconds: 2
+            timeoutSeconds: 5
+            failureThreshold: 150
           readinessProbe:
             exec:
               command: ["sh", "-c", "redis-cli ping | grep -qx PONG"]
