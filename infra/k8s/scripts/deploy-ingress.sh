@@ -28,6 +28,8 @@ case "$ENV" in
       --set "controller.config.proxy-real-ip-cidr=$POD_CIDR"
       --set "controller.service.type=ClusterIP"
       --set "controller.resources.requests.cpu=500m"
+      --set "controller.priorityClassName=fmi-codes-prod"
+      --set "controller.admissionWebhooks.patch.priorityClassName=fmi-codes-prod"
     )
     ;;
   staging)
@@ -35,7 +37,9 @@ case "$ENV" in
     INGRESS_NAMESPACE="${INGRESS_NAMESPACE:-ingress-nginx-staging}"
     INGRESS_RELEASE="${INGRESS_RELEASE:-ingress-nginx-staging}"
     # Reached only over the tailnet (overlays/staging/tailnet), so the controller binds no host
-    # ports: the Tailscale proxy holds the certificate.
+    # ports: the Tailscale proxy holds the certificate. The overlay also holds the namespace's
+    # quota, which counts the controller's requests and limits: the requests are the chart's
+    # defaults, set here so a chart bump can't change them.
     TAILNET_OVERLAY="overlays/staging/tailnet"
     HELM_SET_ARGS=(
       --set "controller.config.add-headers=$NAMESPACE/$HEADERS_CONFIGMAP"
@@ -46,6 +50,10 @@ case "$ENV" in
       --set "controller.ingressClass=nginx-staging"
       --set "controller.electionID=ingress-nginx-staging-leader"
       --set "controller.service.type=ClusterIP"
+      --set "controller.resources.requests.cpu=100m"
+      --set "controller.resources.requests.memory=90Mi"
+      --set "controller.resources.limits.cpu=1"
+      --set "controller.resources.limits.memory=512Mi"
     )
     ;;
   *)
@@ -120,6 +128,13 @@ export DOCKER_CONFIG="$HELM_DOCKER_CONFIG"
 log "Adding/refreshing the ingress-nginx Helm repo"
 helm repo add ingress-nginx "$INGRESS_NGINX_REPO" >/dev/null 2>&1 || true
 helm repo update ingress-nginx >/dev/null
+
+# The prod controller and its hook pods name this class. A re-run from this phase, or after the
+# teardown deleted the class, can't count on deploy-stateful.sh or Flux having applied it.
+if [ "$ENV" = "prod" ]; then
+  log "Applying the prod PriorityClass"
+  kubectl apply -f "$K8S_DIR/overlays/prod/ingress/priority-class.yaml"
+fi
 
 log "Deploying ingress-nginx (chart $INGRESS_NGINX_CHART_VERSION)"
 helm upgrade --install "$INGRESS_RELEASE" ingress-nginx/ingress-nginx \

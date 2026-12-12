@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # CI's Stateful tier job: deploys the staging stateful tier with deploy-stateful.sh on a
-# throwaway k3d cluster and proves it works. Postgres: the app role owns everything and every
+# throwaway k3d cluster, under staging's ResourceQuota and LimitRange, and proves it works and
+# that the quota refuses a pod too big for it. Postgres: the app role owns everything and every
 # login needs the right password; Redis: one master that every sentinel names, a hung master
 # failing over, a master's pod handing over before it stops, a full stop and start; then
 # rotate-datastore-password.sh db, db-admin and redis end to end.
@@ -130,12 +131,43 @@ setting() {
   psql_at "$admin_pw" postgres postgres 127.0.0.1 "SELECT setting FROM pg_settings WHERE lower(name) = '$1'"
 }
 
+# $1 the container's CPU limit. Admission runs, the quota included, but nothing is created.
+probe_pod() {
+  kubectl -n "$NS" create --dry-run=server -o name -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: quota-probe
+spec:
+  containers:
+    - name: probe
+      image: busybox
+      resources:
+        limits:
+          cpu: "$1"
+EOF
+}
+
+# On staging Flux applies these with the app overlay; here every restart and failover below runs
+# under them.
+log "Applying $NS's quota and LimitRange"
+kubectl get namespace "$NS" >/dev/null 2>&1 || kubectl create namespace "$NS"
+kubectl apply -f "$K8S_DIR/overlays/$ENV/guards.yaml"
+
 log "Deploying the $ENV stateful tier"
 ENV="$ENV" bash "$SCRIPT_DIR/deploy-stateful.sh"
 before="$(pod_uids)"
 ENV="$ENV" bash "$SCRIPT_DIR/deploy-stateful.sh" >/dev/null
 [ "$(pod_uids)" = "$before" ] || die "a second deploy-stateful.sh run restarted pods"
 ok "a second run changes nothing"
+
+log "The quota admits a small pod and refuses one too big for it"
+out="$(probe_pod 100m 2>&1)" || die "a pod that fits the quota was refused: $out"
+if out="$(probe_pod 20 2>&1)"; then
+  die "a pod with a 20-core limit was admitted"
+fi
+grep -q 'exceeded quota' <<< "$out" || die "unexpected refusal: $out"
+ok "a 100m pod is admitted and a 20-core one refused with 'exceeded quota'"
 
 log "Postgres: ownership, settings and passwords"
 app_pw="$(secret fmi-codes-db password)"

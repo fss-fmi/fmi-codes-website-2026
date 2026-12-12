@@ -7,9 +7,12 @@ spec:
     spec:
       containers:
         - name: postgresql
+          # Staging's ResourceQuota counts CPU limits, so it caps Postgres where prod doesn't; a
+          # throttled staging Postgres slows only staging.
           resources:
             requests:
               cpu: 100m
               memory: 256Mi
             limits:
+              cpu: "1"
               memory: 1Gi

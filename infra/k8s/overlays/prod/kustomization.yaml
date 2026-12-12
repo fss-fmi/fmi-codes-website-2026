@@ -8,6 +8,12 @@ patches:
   target:
     kind: Deployment
     name: backend
+- path: priority-patch.yaml
+  target:
+    kind: Deployment
+- path: job-priority-patch.yaml
+  target:
+    kind: Job
 images:
 - name: fssfmi/fmi-codes-backend
   newName: fssfmi/fmi-codes-backend

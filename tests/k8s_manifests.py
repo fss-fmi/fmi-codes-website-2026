@@ -117,3 +117,50 @@ def overlay_value(
         assert default is not None, f"{pattern!r} not set for {kind}/{name} in {env}"
         return default
     return int(value)
+
+
+def _block(text: str, key: str) -> str | None:
+    """The lines nested under the first `key:` line."""
+    match = re.search(rf"^( *){key}:\n((?:\1  .*\n|\n)*)", text, re.M)
+    return match[2] if match else None
+
+
+def container_resources(doc: str, field: str = "containers") -> dict[str, dict[str, str]]:
+    """Each container's requests and limits under *field*, by container name, with keys such as
+    `limits.cpu`. A container that sets none maps to an empty dict."""
+    block = _block(doc, field)
+    if not block:
+        return {}
+    item_indent = re.search(r"^( *)- ", block, re.M)
+    assert item_indent, f"can't read the {field} list"
+    found: dict[str, dict[str, str]] = {}
+    for item in re.split(rf"^{item_indent[1]}- ", block, flags=re.M)[1:]:
+        name = re.match(r"name: (\S+)", item)
+        assert name, f"a {field} entry doesn't start with its name: {item[:40]!r}"
+        values: dict[str, str] = {}
+        resources = _block(item, "resources") or ""
+        for section in ("requests", "limits"):
+            for key, value in re.findall(
+                r'^ +(cpu|memory): "?([^"\s]+)"?$', _block(resources, section) or "", re.M
+            ):
+                values[f"{section}.{key}"] = value
+        found[name[1]] = values
+    return found
+
+
+def overlay_resources(
+    env: str,
+    base: Path,
+    kind: str,
+    name: str,
+    field: str = "containers",
+    overlays: Path = APP_OVERLAYS,
+) -> dict[str, dict[str, str]]:
+    """container_resources after the overlay's patches, merged by container name and key as a
+    strategic merge patch merges them."""
+    merged = container_resources(base_document(base, kind, name), field)
+    for patch in patches_for(env, kind, name, overlays):
+        for container, values in container_resources(patch, field).items():
+            assert container in merged, f"{env}: a patch adds {container} to {kind}/{name}"
+            merged[container].update(values)
+    return merged
