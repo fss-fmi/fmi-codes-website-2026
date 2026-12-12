@@ -60,9 +60,10 @@ spec:
     alertmanager:
       enabled: true
       # global and templates keep the chart defaults (Helm merges this map over them).
-      # Staging's namespace goes to the staging channel. Everything else, shared alerts
-      # included, goes to the channel of the env this cluster serves: `cluster_url` holds the
-      # prod webhook on the server and the staging one on a staging-only box.
+      # Staging's namespaces (the app's and its ingress controller's) go to the staging channel.
+      # Everything else, shared alerts included, goes to the channel of the env this cluster
+      # serves: `cluster_url` holds the prod webhook on the server and the staging one on a
+      # staging-only box.
       config:
         # A list replaces the chart's, so its four default rules are repeated here.
         inhibit_rules:
@@ -121,7 +122,7 @@ spec:
                 - severity = "info"
             - receiver: slack-staging
               matchers:
-                - namespace = "fmi-codes-staging"
+                - namespace =~ "fmi-codes-staging|ingress-nginx-staging"
         receivers:
           - name: 'null'
           - name: slack
@@ -144,10 +145,10 @@ spec:
                 title: '{{ template "fmi.title" . }}'
                 text: '{{ template "fmi.text" . }}'
       templateFiles:
-        # Node alerts carry namespace=monitoring (the exporter's), so anything outside the two
-        # app namespaces is titled `cluster`; the description names the namespace.
+        # Node alerts carry namespace=monitoring (the exporter's), so anything outside the app
+        # namespaces and staging's ingress is titled `cluster`; the description names the namespace.
         fmi-codes.tmpl: |-
-          {{ define "fmi.env" }}{{ if eq .CommonLabels.namespace "fmi-codes" }}prod{{ else if eq .CommonLabels.namespace "fmi-codes-staging" }}staging{{ else }}cluster{{ end }}{{ end }}
+          {{ define "fmi.env" }}{{ if eq .CommonLabels.namespace "fmi-codes" }}prod{{ else if eq .CommonLabels.namespace "fmi-codes-staging" "ingress-nginx-staging" }}staging{{ else }}cluster{{ end }}{{ end }}
           {{ define "fmi.color" }}{{ if eq .Status "resolved" }}good{{ else if eq .CommonLabels.severity "critical" }}danger{{ else }}warning{{ end }}{{ end }}
           {{ define "fmi.title" }}{{ if eq .Status "resolved" }}✅ Resolved{{ else }}🚨 {{ .CommonLabels.severity | title }}{{ end }}: {{ .CommonLabels.alertname }} · {{ template "fmi.env" . }}{{ end }}
           {{ define "fmi.text" }}{{ $alerts := .Alerts.Firing }}{{ if eq .Status "resolved" }}{{ $alerts = .Alerts.Resolved }}{{ end }}{{ range $alerts }}• *{{ .Annotations.summary }}* {{ .Annotations.description }}{{ with .Annotations.runbook_url }} <{{ . }}|runbook>{{ end }}

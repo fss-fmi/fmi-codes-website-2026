@@ -1,0 +1,13 @@
+# Lets prod's pods preempt staging's (priority 0) when the shared node runs out of room.
+# value and preemptionPolicy are immutable: changing either means deleting and recreating the class.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: fmi-codes-prod
+  labels:
+    app.kubernetes.io/name: fmi-codes-prod
+    app.kubernetes.io/part-of: fmi-codes-website-2026
+    app.kubernetes.io/managed-by: flux
+value: 1000000
+globalDefault: false
+description: "FMI{Codes} production pods: scheduled ahead of staging on the shared node."

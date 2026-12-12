@@ -38,6 +38,7 @@ SCRIPTS = K8S / "scripts"
 STATEFUL_LIB = SCRIPTS / "lib" / "stateful.sh"
 DEPLOY_STATEFUL = SCRIPTS / "deploy-stateful.sh"
 ROTATE = SCRIPTS / "rotate-datastore-password.sh"
+PRIORITY_CLASS = K8S / "overlays" / "prod" / "ingress" / "priority-class.yaml"
 ENVS = ("prod", "staging")
 NAMESPACES = {"prod": "fmi-codes", "staging": "fmi-codes-staging"}
 OFFICIAL = re.compile(r"(postgres|redis):\d+\.\d+(\.\d+)?-bookworm@sha256:[0-9a-f]{64}")
@@ -515,11 +516,11 @@ def test_postgres_reads_its_settings_file_and_listens_on_the_network(env):
     assert re.search(r"^listen_addresses = '\*'$", conf, re.M)
 
 
-@pytest.mark.parametrize("env", ENVS)
-def test_postgres_has_no_cpu_limit(env):
-    """Team changes queue on one advisory lock, so a throttled Postgres slows every one."""
+def test_prod_postgres_has_no_cpu_limit():
+    """Team changes queue on one advisory lock, so a throttled Postgres slows every one. Staging's
+    quota needs a limit there (test_staging_guards.py)."""
     docs = [base_document(POSTGRES, "StatefulSet", "postgres")]
-    docs += patches_for(env, "StatefulSet", "postgres", STATEFUL_OVERLAYS)
+    docs += patches_for("prod", "StatefulSet", "postgres", STATEFUL_OVERLAYS)
     limits = [
         block
         for doc in docs
@@ -681,6 +682,14 @@ def test_deploy_applies_the_envs_overlay_and_waits_for_both(deploy, env):
         in result.calls
     )
     assert not any(c.startswith("helm upgrade") or c.startswith("helm repo") for c in result.calls)
+    # Prod's StatefulSets name the class, and on a new cluster Flux hasn't applied it yet.
+    apply_class = f"kubectl apply -f {PRIORITY_CLASS}"
+    if env == "prod":
+        assert result.calls.index(apply_class) < result.calls.index(
+            f"kubectl apply -k {STATEFUL_OVERLAYS / env}"
+        )
+    else:
+        assert apply_class not in result.calls
 
 
 @needs_bash

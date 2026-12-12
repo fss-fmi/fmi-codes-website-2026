@@ -1,0 +1,40 @@
+# Staging shares the node with prod, so its namespace gets a ceiling (ADR-006). The request caps
+# bound staging's share of a contended CPU; the limit caps bound its bursts. The load test window
+# raises them and its revert lowers them again (docs/testing.md, "Run it on staging").
+# The namespace is set here, not only by the overlay, so test-stateful.sh can apply this file alone.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: staging-quota
+  namespace: fmi-codes-staging
+  labels:
+    app.kubernetes.io/name: fmi-codes-staging-guards
+    app.kubernetes.io/part-of: fmi-codes-website-2026
+    app.kubernetes.io/managed-by: flux
+spec:
+  hard:
+    requests.cpu: "2"
+    requests.memory: 3Gi
+    limits.cpu: "10"
+    limits.memory: 6Gi
+---
+# The quota refuses a pod with a container that sets no CPU or memory request or limit; these
+# fill the gaps (the migrate Job's backup container sets none).
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: staging-defaults
+  namespace: fmi-codes-staging
+  labels:
+    app.kubernetes.io/name: fmi-codes-staging-guards
+    app.kubernetes.io/part-of: fmi-codes-website-2026
+    app.kubernetes.io/managed-by: flux
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 500m
+        memory: 256Mi
+      defaultRequest:
+        cpu: 50m
+        memory: 64Mi

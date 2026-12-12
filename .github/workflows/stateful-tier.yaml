@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - infra/k8s/stateful/**
+      - infra/k8s/overlays/staging/guards.yaml
       - infra/k8s/scripts/deploy-stateful.sh
       - infra/k8s/scripts/rotate-datastore-password.sh
       - infra/k8s/scripts/test-stateful.sh
@@ -56,6 +57,8 @@ jobs:
         run: |
           kubectl -n fmi-codes-staging get pods,pvc,svc,endpoints -o wide || true
           kubectl -n fmi-codes-staging describe pods || true
+          # A pod the quota refuses never exists; its StatefulSet's events say why.
+          kubectl -n fmi-codes-staging describe resourcequota,limitrange,statefulset || true
           for pod in postgres-0 redis-node-0 redis-node-1 redis-node-2; do
             kubectl -n fmi-codes-staging logs "$pod" --all-containers --prefix --tail=200 || true
           done

@@ -290,6 +290,17 @@ jobs:
             out=$(kubectl kustomize "$tmp/k8s/overlays/$env")
             grep -q 'image: docker.io/fssfmi/fmi-codes-backend:1700000000-abc1234' <<< "$out" \
               || { echo "Job image tag was rewritten in $env" >&2; exit 1; }
+            # Prod's Job patch targets kind only, and kustomize skips a target that matches nothing.
+            job=$(awk '/^---$/ { if (j) printf "%s", d; d = ""; j = 0; next }
+              { d = d $0 "\n" } /^kind: Job$/ { j = 1 } END { if (j) printf "%s", d }' <<< "$out")
+            grep -qx '  name: db-migrate-1' <<< "$job" \
+              || { echo "no db-migrate Job in the $env render" >&2; exit 1; }
+            if [ "$env" = prod ]; then
+              grep -qx '      priorityClassName: fmi-codes-prod' <<< "$job" \
+                || { echo "the prod db-migrate Job lacks the prod PriorityClass" >&2; exit 1; }
+            elif grep -q priorityClassName <<< "$out"; then
+              echo "the staging render names a PriorityClass" >&2; exit 1
+            fi
           done
           # The staging overlay's Flux image-policy markers must survive the render.
           grep -c '\$imagepolicy' "$tmp/k8s/overlays/staging/kustomization.yaml" | grep -qx 2 \

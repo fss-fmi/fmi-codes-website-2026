@@ -1,0 +1,10 @@
+# Applied to every StatefulSet by target, so the name below is a placeholder. deploy-stateful.sh
+# applies the PriorityClass (overlays/prod/ingress/priority-class.yaml) before this overlay.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: every-statefulset
+spec:
+  template:
+    spec:
+      priorityClassName: fmi-codes-prod

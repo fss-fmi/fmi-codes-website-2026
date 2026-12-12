@@ -7,10 +7,10 @@ covered separately, by the [Slack PR feed](../github-automation.md#slack-pr-feed
 There are two channels, `#cluster-alerts-prod` and `#cluster-alerts-staging`, split by who has
 to act:
 
-| Goes to                                                                      | On the prod server        | On a staging-only box     |
-| ---------------------------------------------------------------------------- | ------------------------- | ------------------------- |
-| the `fmi-codes-staging` namespace, staging's Flux objects, image automation  | `#cluster-alerts-staging` | `#cluster-alerts-staging` |
-| everything else: `fmi-codes`, the node, monitoring, Flux core, Helm releases | `#cluster-alerts-prod`    | `#cluster-alerts-staging` |
+| Goes to                                                                                                  | On the prod server        | On a staging-only box     |
+| -------------------------------------------------------------------------------------------------------- | ------------------------- | ------------------------- |
+| the `fmi-codes-staging` and `ingress-nginx-staging` namespaces, staging's Flux objects, image automation | `#cluster-alerts-staging` | `#cluster-alerts-staging` |
+| everything else: `fmi-codes`, the node, monitoring, Flux core, Helm releases                             | `#cluster-alerts-prod`    | `#cluster-alerts-staging` |
 
 Alerts shared by both envs go to the channel of the env the cluster serves: on a shared node a
 node problem is a prod problem. The `alertmanager-slack` Secret holds two webhooks: `cluster_url` for
@@ -23,11 +23,12 @@ bootstrapped before the label existed run `kubectl apply -f infra/k8s/flux/self.
 - **Alertmanager** (part of `kps`) posts Prometheus alerts about pods, Jobs, rollouts, the node,
   volumes, scrape targets and the monitoring stack itself. One message per alert name and
   namespace, a `✅ Resolved` message when it clears, and a reminder every 12 hours while it
-  keeps firing. The title names the env: `prod` (`fmi-codes`), `staging` (`fmi-codes-staging`)
-  or `cluster` for everything else (node alerts carry the exporter's `monitoring` namespace, so
-  the namespace alone can't tell them from the monitoring stack's own); the text names the
-  namespace. The title links to this page. A crash loop inhibits the `KubePodNotReady` of the
-  same pod and the replica and rollout alerts of its namespace, so one incident posts once.
+  keeps firing. The title names the env: `prod` (`fmi-codes`), `staging` (`fmi-codes-staging`,
+  `ingress-nginx-staging`) or `cluster` for everything else (node alerts carry the exporter's
+  `monitoring` namespace, so the namespace alone can't tell them from the monitoring stack's
+  own); the text names the namespace. The title links to this page. A crash loop inhibits the
+  `KubePodNotReady` of the same pod and the replica and rollout alerts of its namespace, so one
+  incident posts once.
   `CloudflareTunnelDown` does the same for `cloudflared`'s own pod, Deployment and `TargetDown`
   alerts, and `SiteHighErrorRate` for `BackendHighErrorRate` in its namespace. A muted alert's
   reminders and `✅ Resolved` are muted too, so a `BackendHighErrorRate` that posted first goes
@@ -91,6 +92,21 @@ Posts that look like noise but aren't:
 - **One webhook key set, the other empty.** Every send to the empty one fails, and
   `AlertmanagerFailedToSendAlerts` posts to the cluster's channel. Set both keys. With both
   empty nothing is posted at all.
+- **A staging pod the quota refused.** `fmi-codes-staging` and `ingress-nginx-staging` each
+  carry a ResourceQuota ([ADR-006](../adr/006-self-hosted-k3s-pull-based-gitops.md)). A pod
+  that would take its namespace past it is never created, so no `KubePodNotReady` posts: the
+  Deployment or StatefulSet stays short and `KubeDeploymentReplicasMismatch`,
+  `KubeDeploymentRolloutStuck` or `KubeStatefulSetReplicasMismatch` posts after 15 minutes,
+  and a refused Job (the `db-migrate` Job, the load test) fails at its `activeDeadlineSeconds`
+  with `KubeJobFailed`. `KubeQuotaExceeded` (a warning) posts when use stays above the quota,
+  which happens when the quota is lowered under pods already running; `KubeQuotaFullyUsed` and
+  `KubeQuotaAlmostFull` are info and stay quiet. The refusal is an event on the ReplicaSet,
+  StatefulSet or Job that tried, naming what was asked, what is used and the cap:
+
+  ```bash
+  kubectl -n fmi-codes-staging get events --field-selector reason=FailedCreate   # ... exceeded quota: staging-quota, requested: ...
+  kubectl -n fmi-codes-staging describe resourcequota staging-quota            # Used against Hard
+  ```
 
 Not covered:
 

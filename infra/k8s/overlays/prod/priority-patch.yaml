@@ -1,0 +1,10 @@
+# Applied to every Deployment by target, so the name below is a placeholder. The PriorityClass
+# lives in overlays/prod/ingress, which Flux applies before this overlay.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: every-deployment
+spec:
+  template:
+    spec:
+      priorityClassName: fmi-codes-prod

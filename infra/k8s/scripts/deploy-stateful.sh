@@ -98,6 +98,13 @@ kubectl -n "$NAMESPACE" create configmap "$INITDB_CONFIGMAP" \
   | kubectl label --local -f - app.kubernetes.io/managed-by=deploy-stateful -o yaml \
   | kubectl apply -f -
 
+# Prod's StatefulSets name this class, and on a new cluster Phase 2 runs before Flux applies it
+# with the ingress overlay.
+if [ "$ENV" = "prod" ]; then
+  log "Applying the prod PriorityClass"
+  kubectl apply -f "$K8S_DIR/overlays/prod/ingress/priority-class.yaml"
+fi
+
 log "Applying the $ENV stateful tier ($OVERLAY)"
 kubectl apply -k "$OVERLAY"
 

@@ -132,6 +132,13 @@ if flux_owns_app "$FLUX_KUSTOMIZATION"; then
   exit 0
 fi
 
+# Prod's Deployments name this class. A re-run from this phase, or after the teardown deleted the
+# class, can't count on deploy-stateful.sh having applied it.
+if [ "$ENV" = "prod" ]; then
+  log "Applying the prod PriorityClass"
+  kubectl apply -f "$K8S_DIR/overlays/prod/ingress/priority-class.yaml"
+fi
+
 log "Applying backend and frontend manifests"
 kubectl apply -k "$APP_OVERLAY"
 
