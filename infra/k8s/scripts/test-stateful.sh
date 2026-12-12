@@ -3,7 +3,8 @@
 # throwaway k3d cluster, under staging's ResourceQuota and LimitRange, and proves it works and
 # that the quota refuses a pod too big for it. Postgres: the app role owns everything and every
 # login needs the right password; Redis: one master that every sentinel names, a hung master
-# failing over, a master's pod handing over before it stops, a full stop and start; then
+# failing over, a master's pod handing over before it stops, a full stop and start, and two
+# rolling restarts of every pod (the master restarted last, then in the middle); then
 # rotate-datastore-password.sh db, db-admin and redis end to end.
 # Destructive (it stops Redis and changes passwords), so it refuses any context but k3d's.
 
@@ -120,6 +121,47 @@ write_via_sentinel() {
 }
 
 has_key() { [ "$(rcli "$1" redis get "$2")" = "written" ]; }
+
+# $1 sentinel pod, $2 node: the node's replica priority as that sentinel last read it.
+known_priority() {
+  rcli "$1" sentinel -p 26379 sentinel replicas "$MASTER_SET" | awk -v node="$2.$HEADLESS" \
+    'prev == "ip" { ip = $0 } prev == "slave-priority" && ip == node { print; exit } { prev = $0 }'
+}
+
+# Every sentinel has read $1's replica priority as $2.
+priority_known() {
+  local pod
+  for pod in "${NODES[@]}"; do [ "$(known_priority "$pod" "$1")" = "$2" ] || return 1; done
+}
+
+# $1 the master before the roll. Restarts every pod in StatefulSet order, highest ordinal first,
+# as deploy-stateful.sh does after a template change. The master's pod has to hand over with no
+# sentinel seeing it down, and the roll has to leave both replicas linked to the new master
+# (none chained behind a replica, none unknown to a sentinel) with no write lost.
+roll_and_check() {
+  local old="$1" key="stateful-ci:roll-$1" since new pod sentinel_log
+  write_via_sentinel "$old" "$key" 2 || die "a write before rolling with $old as master failed"
+  since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  kubectl -n "$NS" rollout restart statefulset/redis-node >/dev/null
+  kubectl -n "$NS" rollout status statefulset/redis-node --timeout="${READY_TIMEOUT}s" >/dev/null
+  wait_for 60 "no node took over from $old in the roll" failed_over_from "$old" "${NODES[@]}"
+  new="$(named_master "$old")"
+  new="${new%%.*}"
+  wait_for 120 "the roll left a replica unlinked, chained or unknown around $new" cluster_settled "$new"
+  for pod in "${NODES[@]}"; do
+    sentinel_log="$(kubectl -n "$NS" logs "$pod" -c sentinel --since-time="$since")"
+    # Only the pods restarted before the master's were up to see the switch.
+    if [ "${pod##*-}" -gt "${old##*-}" ]; then
+      grep -q '+switch-master' <<< "$sentinel_log" || die "the sentinel in $pod never switched masters in the roll"
+    fi
+    ! grep -q "+odown master $MASTER_SET" <<< "$sentinel_log" \
+      || die "the sentinel in $pod saw $old go down in the roll: it stopped without handing over"
+    ! grep -q -- '-failover-abort' <<< "$sentinel_log" || die "the sentinel in $pod aborted a failover in the roll"
+  done
+  for pod in "${NODES[@]}"; do has_key "$pod" "$key" || die "$pod lost a write in the roll"; done
+  write_via_sentinel "$new" "$key-after" 2 || die "a write after the roll did not reach both replicas"
+  ok "the roll moved the master from $old to $new with no sentinel seeing it down, both replicas linked to it and no write lost"
+}
 
 pod_uids() {
   kubectl -n "$NS" get pods -l 'app.kubernetes.io/instance in (postgres,redis)' \
@@ -283,6 +325,22 @@ kubectl -n "$NS" rollout status statefulset/redis-node --timeout="${READY_TIMEOU
 wait_for 120 "after a full restart redis-node-0 is not the agreed master" cluster_settled redis-node-0
 has_key redis-node-0 stateful-ci:third || die "the data did not survive the restart"
 ok "redis-node-0 came back as master with its data, replicas linked, sentinels agreed"
+
+log "Redis: a rolling restart with the master restarted last"
+roll_and_check redis-node-0
+
+log "Redis: a rolling restart with the master restarted in the middle"
+# The master on redis-node-1, so redis-node-2 restarts and resyncs just before the master's pod
+# hands over (#359's chained replica). Priority 0 keeps redis-node-0 from winning both the move
+# here and that handover; its own restart in the roll regenerates its config, which drops it.
+rcli redis-node-0 redis config set replica-priority 0 >/dev/null
+wait_for 30 "the sentinels never read redis-node-0's priority 0" priority_known redis-node-0 0
+if [ "$(named_master redis-node-1)" != "redis-node-1.$HEADLESS" ]; then
+  [ "$(rcli redis-node-1 sentinel -p 26379 sentinel failover "$MASTER_SET")" = OK ] \
+    || die "the sentinels refused to move the master to redis-node-1"
+fi
+wait_for 120 "redis-node-1 never became the settled master" cluster_settled redis-node-1
+roll_and_check redis-node-1
 
 log "Password rotation, end to end"
 for target in db db-admin redis; do
