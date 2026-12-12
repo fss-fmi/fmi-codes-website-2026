@@ -207,8 +207,12 @@ initdb_conf="$(kubectl -n "$NS" exec postgres-0 -c postgresql -- sh -c 'cat "$PG
 missing="$(comm -23 <(grep -oE '^[a-z_]+' <<< "$initdb_conf" | sort -u) \
   <(grep -oE '^[a-z_]+' "$OVERLAY/postgresql.conf" | sort -u))"
 [ -z "$missing" ] || die "initdb sets settings the overlay's postgresql.conf lacks: $missing"
-for pair in "config_file=/etc/postgresql/postgresql.conf" "max_connections=150" "listen_addresses=*" \
-  "tcp_user_timeout=10000" "tcp_keepalives_idle=30" "timezone=Etc/UTC" "password_encryption=scram-sha-256"; do
+# Read from the overlay: the load test window raises it (docs/testing.md).
+max_connections="$(awk '$1 == "max_connections" { print $3 }' "$OVERLAY/postgresql.conf")"
+[ -n "$max_connections" ] || die "no max_connections in $OVERLAY/postgresql.conf"
+for pair in "config_file=/etc/postgresql/postgresql.conf" "max_connections=$max_connections" \
+  "listen_addresses=*" "tcp_user_timeout=10000" "tcp_keepalives_idle=30" "timezone=Etc/UTC" \
+  "password_encryption=scram-sha-256"; do
   [ "$(setting "${pair%%=*}")" = "${pair#*=}" ] || die "${pair%%=*} is not ${pair#*=}"
 done
 ok "the server runs on the overlay's settings, which cover everything initdb would have set"
