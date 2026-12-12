@@ -3,8 +3,8 @@
 # throwaway k3d cluster, under staging's ResourceQuota and LimitRange, and proves it works and
 # that the quota refuses a pod too big for it. Postgres: the app role owns everything and every
 # login needs the right password; Redis: one master that every sentinel names, a hung master
-# failing over, a master's pod handing over before it stops, a full stop and start, and two
-# rolling restarts of every pod (the master restarted last, then in the middle); then
+# failing over, a master's pod handing over before it stops, a full stop and start followed by
+# two rolling restarts of every pod (the master restarted last, then in the middle); then
 # rotate-datastore-password.sh db, db-admin and redis end to end.
 # Destructive (it stops Redis and changes passwords), so it refuses any context but k3d's.
 
@@ -136,31 +136,49 @@ priority_known() {
   for pod in "${NODES[@]}"; do [ "$(known_priority "$pod" "$1")" = "$2" ] || return 1; done
 }
 
+# Every node has a non-empty file in directory $1.
+all_nonempty() {
+  local pod
+  for pod in "${NODES[@]}"; do [ -s "$1/$pod" ] || return 1; done
+}
+
 # $1 the master before the roll. Restarts every pod in StatefulSet order, highest ordinal first,
 # as deploy-stateful.sh does after a template change. The master's pod has to hand over with no
 # sentinel seeing it down, and the roll has to leave both replicas linked to the new master
 # (none chained behind a replica, none unknown to a sentinel) with no write lost.
 roll_and_check() {
-  local old="$1" key="stateful-ci:roll-$1" since new pod sentinel_log
+  local old="$1" key="stateful-ci:roll-$1" since new pod sentinel_log logs followers=()
   write_via_sentinel "$old" "$key" 2 || die "a write before rolling with $old as master failed"
   since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  # kubectl logs reads only a pod's current container, so each old sentinel's log is followed
+  # until the roll replaces its pod, or the sentinels restarted after the handover go unchecked.
+  logs="$(mktemp -d)"
+  # Each prints its last earlier line at once, so a follower is known to hold the old container
+  # before the roll starts; the lines from before the roll are dropped when it is read.
+  for pod in "${NODES[@]}"; do
+    timeout "$((READY_TIMEOUT + 60))" kubectl -n "$NS" logs -f "$pod" -c sentinel --timestamps \
+      --tail=1 > "$logs/$pod" 2>/dev/null &
+    followers+=("$!")
+  done
+  wait_for 30 "a sentinel's log could not be followed" all_nonempty "$logs"
   rollout_restart "$NS" statefulset/redis-node "$READY_TIMEOUT" >/dev/null
+  wait "${followers[@]}" || true
   wait_for 60 "no node took over from $old in the roll" failed_over_from "$old" "${NODES[@]}"
   new="$(named_master "$old")"
   new="${new%%.*}"
   wait_for 120 "the roll left a replica unlinked, chained or unknown around $new" cluster_settled "$new"
   for pod in "${NODES[@]}"; do
-    sentinel_log="$(kubectl -n "$NS" logs "$pod" -c sentinel --since-time="$since")"
-    # Only the pods restarted before the master's were up to see the switch.
-    if [ "${pod##*-}" -gt "${old##*-}" ]; then
-      grep -q '+switch-master' <<< "$sentinel_log" || die "the sentinel in $pod never switched masters in the roll"
-    fi
+    # The old sentinel's log, then the new one's: each pod has one of them up at the switch.
+    sentinel_log="$(awk -v since="$since" 'substr($1, 1, 19) "Z" >= since' "$logs/$pod"
+      kubectl -n "$NS" logs "$pod" -c sentinel --since-time="$since")"
+    grep -q '+switch-master' <<< "$sentinel_log" || die "the sentinel in $pod never switched masters in the roll"
     ! grep -q "+odown master $MASTER_SET" <<< "$sentinel_log" \
       || die "the sentinel in $pod saw $old go down in the roll: it stopped without handing over"
     ! grep -q -- '-failover-abort' <<< "$sentinel_log" || die "the sentinel in $pod aborted a failover in the roll"
   done
   for pod in "${NODES[@]}"; do has_key "$pod" "$key" || die "$pod lost a write in the roll"; done
   write_via_sentinel "$new" "$key-after" 2 || die "a write after the roll did not reach both replicas"
+  rm -rf "$logs"
   ok "the roll moved the master from $old to $new with no sentinel seeing it down, both replicas linked to it and no write lost"
 }
 

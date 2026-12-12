@@ -6,11 +6,13 @@ SENTINEL_FAILOVER_TIMEOUT_MS=10000
 SENTINEL_PARALLEL_SYNCS=1
 # How long a stopping master waits for its handover, then how long its sentinel stays up so the
 # others hear of the switch (hello messages go out every 2 s) before the old master is gone. A
-# refused handover is asked for again until HANDOVER_ASK_CUTOFF_S before the wait ends. Calls
-# to this pod's own sentinel and Redis give up after LOCAL_TIMEOUT_S. redis.yaml's
+# refused handover is asked for again until HANDOVER_ASK_CUTOFF_S before the wait ends, and given
+# up after HANDOVER_NO_REPLICA_PASSES passes in a row with no replica connected. Calls to this
+# pod's own sentinel and Redis give up after LOCAL_TIMEOUT_S. redis.yaml's
 # terminationGracePeriodSeconds covers the waits, a last loop pass and Redis's own shutdown.
 HANDOVER_WAIT_S=20
 HANDOVER_ASK_CUTOFF_S=5
+HANDOVER_NO_REPLICA_PASSES=3
 HELLO_WAIT_S=4
 LOCAL_TIMEOUT_S=2
 # What redis-prestop.sh is doing, for sentinel-prestop.sh (an emptyDir both containers mount;

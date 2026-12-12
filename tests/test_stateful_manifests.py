@@ -209,8 +209,8 @@ def test_a_stopping_master_hands_over_within_the_grace_period():
     """Both containers run a handover preStop and share its state, and the pod outlives each
     hook's worst case (its wait, a last loop pass of local calls, then Redis's own shutdown or
     the sentinel's hello wait), or the kubelet kills it halfway through. The sentinel's hook
-    waits out the redis one's last pass, then makes one of its own; the last handover ask starts
-    before the cutoff and ends before the wait does."""
+    waits out the redis one's last pass, then makes one of its own; the last handover ask ends
+    by the cutoff, before the wait does."""
     sts = base_document(REDIS, "StatefulSet", "redis-node")
     kustomization = _read(BASE / "kustomization.yaml")
     state_dir = str(PurePosixPath(_lib_value("HANDOVER_STATE")).parent)
@@ -235,11 +235,12 @@ def test_a_stopping_master_hands_over_within_the_grace_period():
     assert int(grace[1]) >= max(redis_worst, sentinel_worst)
 
 
-# FAKE_ANSWERS, FAKE_INFO and FAKE_FAILOVER are comma-separated, one entry per call of their
-# command (the last repeats). get-master-addr-by-name: self, nodeN or empty (no answer). INFO
-# replication, in CRLF lines as Redis sends them: alone (a master with no replica), syncing (its
-# replica in its initial sync), online (its replica online), linked or unlinked (a replica with
-# its link up or down), anything else no answer.
+# FAKE_ANSWERS, FAKE_INFO, FAKE_FAILOVER and FAKE_PING are comma-separated, one entry per call
+# of their command (the last repeats). get-master-addr-by-name: self, nodeN or empty (no
+# answer). INFO replication, in CRLF lines as Redis sends them: alone (a master with no replica),
+# syncing (its replica in its initial sync), online (its replica online), linked or unlinked (a
+# replica with its link up or down), anything else no answer. FAKE_PING_WRITES, when set, is
+# written to the handover state on every ping.
 REDIS_CLI_STUB = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$FAKE_LOG"
 # $1 the answers, $2 a pattern matching the logged calls of this command
@@ -252,7 +253,9 @@ pick() {
 replica=slave0:ip=redis-node-1.redis-headless.ns.svc.cluster.local,port=6379
 case "$*" in
   role) printf '%s\\n' "$FAKE_ROLE" 0 ;;
-  ping) echo "$FAKE_PING" ;;
+  ping)
+    [ -z "${FAKE_PING_WRITES:-}" ] || printf '%s\\n' "$FAKE_PING_WRITES" > "$FAKE_STATE"
+    pick "$FAKE_PING" '^ping$'; echo ;;
   "info replication")
     case "$(pick "$FAKE_INFO" '^info replication$')" in
       alone) printf '# Replication\\r\\nrole:master\\r\\nconnected_slaves:0\\r\\n' ;;
@@ -286,6 +289,7 @@ FLAGS = "-p 26379 sentinel master mymaster"
 IN_PROGRESS = "master,failover_in_progress"
 # redis-cli prints an error reply without its leading "-" when it doesn't write to a terminal.
 REFUSED = "NOGOODSLAVE No suitable replica to promote"
+NO_REPLICA_PASSES = _lib_seconds("HANDOVER_NO_REPLICA_PASSES")
 
 needs_redis_scripts = pytest.mark.skipif(
     sys.platform == "win32" or shutil.which("timeout") is None,
@@ -332,6 +336,7 @@ def _run_redis_script(tmp_path, name, replace=(), lib=None, **fake):
             "POD_NAMESPACE": "ns",
             "REDISCLI_AUTH": "pw",
             "FAKE_LOG": str(log),
+            "FAKE_STATE": str(state),
         },
     )
     calls = log.read_text().splitlines()
@@ -344,7 +349,12 @@ def _run_redis_script(tmp_path, name, replace=(), lib=None, **fake):
     [
         ({"role": "slave"}, [ROLE], "done"),
         ({"answers": "node1"}, [ROLE, ASK], "done"),
-        ({"info": "alone"}, [ROLE, ASK, INFO], "done"),
+        ({"info": "alone"}, [ROLE, ASK, INFO] + [ASK, INFO] * (NO_REPLICA_PASSES - 1), "done"),
+        (
+            {"info": "alone,online", "answers": "self,self,node1"},
+            [ROLE, ASK, INFO, ASK, INFO, FAILOVER, FLAGS, ASK],
+            None,
+        ),
         (
             {"answers": "self,self,node1"},
             [ROLE, ASK, INFO, FAILOVER, FLAGS, ASK, FLAGS, ASK],
@@ -354,12 +364,12 @@ def _run_redis_script(tmp_path, name, replace=(), lib=None, **fake):
         ({"flags": "master"}, [ROLE, ASK, INFO, FAILOVER, FLAGS, ASK], "done"),
         (
             {"info": "syncing,online", "answers": "self,self,node1"},
-            [ROLE, ASK, INFO, INFO, FAILOVER, FLAGS, ASK, FLAGS, ASK],
+            [ROLE, ASK, INFO, ASK, INFO, FAILOVER, FLAGS, ASK],
             None,
         ),
         (
             {"failover": f"{REFUSED},OK", "answers": "self,self,node1"},
-            [ROLE, ASK, INFO, FAILOVER, INFO, FAILOVER, FLAGS, ASK, FLAGS, ASK],
+            [ROLE, ASK, INFO, FAILOVER, ASK, INFO, FAILOVER, FLAGS, ASK],
             None,
         ),
         (
@@ -367,25 +377,36 @@ def _run_redis_script(tmp_path, name, replace=(), lib=None, **fake):
             [ROLE, ASK, INFO, FAILOVER, FLAGS, ASK, FLAGS, ASK],
             None,
         ),
+        ({"failover": REFUSED, "answers": "self,node1"}, [ROLE, ASK, INFO, FAILOVER, ASK], None),
+        (
+            {"failover": REFUSED, "info": "online,linked"},
+            [ROLE, ASK, INFO, FAILOVER, ASK, INFO],
+            None,
+        ),
     ],
     ids=[
         "replica",
         "sentinel-names-another",
         "no-replica",
+        "replica-reconnects",
         "handover",
         "no-answer",
         "aborted",
         "replica-online-later",
         "refused-then-ok",
         "in-progress",
+        "switched-between-asks",
+        "demoted-between-asks",
     ],
 )
 def test_the_redis_prestop_hands_a_master_over(tmp_path, fake, calls, state):
-    """A replica, or a master with no replica connected, returns at once. A master asks its
-    sentinel for a failover once a replica is online, asking again each second while it is
-    refused, and returns once the sentinel names another node, asking again when it doesn't
-    answer, or once the failover is aborted. A failover already in progress is waited on the
-    same way. No write pause: it would stall the other sentinels' PINGs."""
+    """A replica returns at once, and a master once no replica has been connected for
+    HANDOVER_NO_REPLICA_PASSES passes in a row. A master asks its sentinel for a failover once a
+    replica is online, asking again each second while it is refused, and returns once the
+    sentinel names another node, asking again when it doesn't answer, or once the failover is
+    aborted. A failover already in progress is waited on the same way, and one that moved the
+    master between two asks (an OK lost to the timeout, or another sentinel's) ends the asking
+    as handed over. No write pause: it would stall the other sentinels' PINGs."""
     result, made, written = _run_redis_script(tmp_path, "redis-prestop.sh", **fake)
     assert result.returncode == 0, result.stderr
     assert made == calls
@@ -394,12 +415,16 @@ def test_the_redis_prestop_hands_a_master_over(tmp_path, fake, calls, state):
 
 @needs_redis_scripts
 @pytest.mark.parametrize(
-    "fake", [{"failover": REFUSED}, {"info": "none"}], ids=["refused", "no-info"]
+    "fake",
+    [{"failover": REFUSED, "flags": "master"}, {"info": "none", "flags": "master"}],
+    ids=["refused", "no-info"],
 )
 def test_the_redis_prestop_stops_asking_before_the_wait_ends(tmp_path, fake):
-    """Asked each second until HANDOVER_ASK_CUTOFF_S before the handover wait ends, then
-    given up: an OK any later could leave this pod's sentinel stopping mid-failover."""
-    window = 3
+    """Asked each second while its OK, LOCAL_TIMEOUT_S at most, still comes before
+    HANDOVER_ASK_CUTOFF_S before the handover wait ends, then given up once no failover runs:
+    an OK any later could leave this pod's sentinel stopping mid-failover."""
+    # Wide enough that the first pass asks even when it starts a whole second late.
+    window = _lib_seconds("LOCAL_TIMEOUT_S") + 3
     wait = _lib_seconds("HANDOVER_ASK_CUTOFF_S") + window
     began = time.monotonic()
     result, made, written = _run_redis_script(
@@ -409,12 +434,37 @@ def test_the_redis_prestop_stops_asking_before_the_wait_ends(tmp_path, fake):
     assert result.returncode == 0, result.stderr
     assert written == "done"
     assert made[:2] == [ROLE, ASK]
-    asks = made[2:]
-    assert asks.count(INFO) >= 2
-    expected = [INFO, FAILOVER] if "failover" in fake else [INFO]
-    assert asks == expected * asks.count(INFO)
+    passes = "".join({INFO: "I", FAILOVER: "F", ASK: "A", FLAGS: "L"}[call] for call in made[2:])
+    assert passes.count("I") >= 2
+    # Asked on every pass until an OK could come after the cutoff, and never after that.
+    assert re.fullmatch(r"IFA(IFA)*(IA)*L" if "failover" in fake else r"IA(IA)*L", passes), passes
     # The hook counts whole seconds of `date +%s`, so its window can end up to 1 s early.
     assert window - 1 <= elapsed < window + 2
+
+
+@needs_redis_scripts
+@pytest.mark.parametrize(
+    ("fake", "calls", "state"),
+    [
+        ({"flags": "master"}, [ROLE, ASK, INFO, ASK, FLAGS], "done"),
+        ({"answers": "self,self,node1"}, [ROLE, ASK, INFO, ASK, FLAGS, FLAGS, ASK], "handed-over"),
+    ],
+    ids=["nothing-running", "failover-running"],
+)
+def test_the_redis_prestop_never_asks_when_the_ok_could_come_after_the_cutoff(
+    tmp_path, fake, calls, state
+):
+    """An ask takes up to LOCAL_TIMEOUT_S, so none goes out once less than that is left before
+    HANDOVER_ASK_CUTOFF_S: here the whole ask window is 1 s, shorter than one ask. A failover
+    running when the window closes (an OK lost to the timeout, or another sentinel's) is still
+    waited on."""
+    wait = _lib_seconds("HANDOVER_ASK_CUTOFF_S") + 1
+    result, made, written = _run_redis_script(
+        tmp_path, "redis-prestop.sh", lib={"HANDOVER_WAIT_S": wait}, **fake
+    )
+    assert result.returncode == 0, result.stderr
+    assert made == calls
+    assert written == state
 
 
 @needs_redis_scripts
@@ -422,10 +472,11 @@ def test_the_redis_prestop_stops_asking_before_the_wait_ends(tmp_path, fake):
     ("state", "ping", "pings", "wait"),
     [
         ("done", "PONG", False, None),
-        ("started", "Could not connect", True, None),
+        ("started", "Could not connect", True, "MISSED"),
         ("handed-over", "PONG", False, "HELLO_WAIT_S"),
         (None, "PONG", True, "LOCAL_TIMEOUT_S"),
         ("started", "PONG", True, "LAST_PASS"),
+        ("started", "Could not connect,PONG", True, "LAST_PASS"),
     ],
     ids=[
         "no-handover",
@@ -433,18 +484,21 @@ def test_the_redis_prestop_stops_asking_before_the_wait_ends(tmp_path, fake):
         "handed-over",
         "only-the-sentinel-stops",
         "handover-never-ends",
+        "one-slow-ping",
     ],
 )
 def test_the_sentinel_prestop_waits_out_the_handover(tmp_path, state, ping, pings, wait):
-    """It waits HELLO_WAIT_S after a handover, returns at once when there is none or Redis has
-    stopped, and after 2 x LOCAL_TIMEOUT_S when no redis-prestop.sh is running at all. A
-    handover still running keeps it up until redis-prestop.sh's wait and its last pass are
-    over, so an outcome written at the very end is still read (HANDOVER_WAIT_S cut to 1 s)."""
+    """It waits HELLO_WAIT_S after a handover, returns at once when there is none, after two
+    missed pings in a row (1 s apart) when Redis has stopped, and after 2 x LOCAL_TIMEOUT_S
+    when no redis-prestop.sh is running at all. A handover still running keeps it up until
+    redis-prestop.sh's wait and its last pass are over, so an outcome written at the very end
+    is still read (HANDOVER_WAIT_S cut to 1 s); one slow ping doesn't end it."""
     if state:
         (tmp_path / "state").write_text(state + "\n")
     local = _lib_seconds("LOCAL_TIMEOUT_S")
     least = {None: 0, "HELLO_WAIT_S": _lib_seconds("HELLO_WAIT_S"), "LOCAL_TIMEOUT_S": 2 * local}
     least["LAST_PASS"] = 1 + 2 * local + 1
+    least["MISSED"] = 1
     lib = {"HANDOVER_WAIT_S": 1} if wait == "LAST_PASS" else None
     began = time.monotonic()
     result, made, _ = _run_redis_script(tmp_path, "sentinel-prestop.sh", lib=lib, ping=ping)
@@ -456,6 +510,22 @@ def test_the_sentinel_prestop_waits_out_the_handover(tmp_path, state, ping, ping
         assert made == []
     # The hook counts whole seconds of `date +%s`, so its waits can end up to 1 s early.
     assert least[wait] - 1 <= elapsed < least[wait] + 2 * local
+
+
+@needs_redis_scripts
+def test_the_sentinel_prestop_reads_a_handover_written_as_redis_stops(tmp_path):
+    """redis-prestop.sh can write handed-over, and Redis stop, between this hook's read of the
+    state and its ping. A missed ping reads the state again, so the hello wait still runs."""
+    (tmp_path / "state").write_text("started\n")
+    began = time.monotonic()
+    result, made, _ = _run_redis_script(
+        tmp_path, "sentinel-prestop.sh", ping="Could not connect", ping_writes="handed-over"
+    )
+    elapsed = time.monotonic() - began
+    assert result.returncode == 0, result.stderr
+    assert made == ["ping"]
+    hello = _lib_seconds("HELLO_WAIT_S")
+    assert hello <= elapsed < hello + 3
 
 
 @needs_redis_scripts

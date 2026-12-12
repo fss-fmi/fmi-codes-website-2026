@@ -441,8 +441,9 @@ release of Postgres 16 and Redis 7.4 every month and before every event
    lists it before the next pod goes ([ADR-022](../adr/022-official-images-own-stateful-manifests.md)).
    The first run with that pacing (#359) still stops each old pod with the old preStop, which
    gives up on the first refused handover; the pacing already applies to that roll, so it
-   should hand over anyway. Either way, before you move on, run
-   `redis-cli -p 26379 SENTINEL master mymaster` in each pod's `sentinel` container: every
+   should hand over anyway. Either way, before you move on, wait 20 s after the script ends
+   (it can return before the last pod's new sentinel has listed the replicas), then
+   run `redis-cli -p 26379 SENTINEL master mymaster` in each pod's `sentinel` container: every
    one should give the same `ip` and `num-slaves` 2.
 
 A new major version (Postgres 17, Redis 8) is not a patch: it needs a dump and restore like
