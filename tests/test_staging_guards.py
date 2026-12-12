@@ -40,8 +40,6 @@ GUARDS = {
     APP_NS: (APP_OVERLAYS / "staging", "guards.yaml"),
     INGRESS_NS: (APP_OVERLAYS / "staging" / "tailnet", "guards.yaml"),
 }
-# The ingress-nginx chart's own controller requests: deploy-ingress.sh sets only the limits.
-CHART_CONTROLLER_REQUESTS = {"requests.cpu": "100m", "requests.memory": "90Mi"}
 PRIORITY = r"^      priorityClassName: (\S+)$"
 KEYS = ("requests.cpu", "limits.cpu", "requests.memory", "limits.memory")
 
@@ -104,6 +102,32 @@ def test_the_prod_ingress_controller_and_its_hooks_run_at_the_prod_class():
     assert not [key for key in _helm_sets("staging") if "priorityClassName" in key]
 
 
+# Each prod deploy script and the line that creates its pods.
+DEPLOY_STEPS = {
+    "deploy-stateful.sh": r'^kubectl apply -k "\$OVERLAY"$',
+    "deploy-app.sh": r'^kubectl apply -k "\$APP_OVERLAY"$',
+    "deploy-ingress.sh": r"^helm upgrade --install ",
+}
+APPLY_CLASS = (
+    r'^if \[ "\$ENV" = "prod" \]; then\n'
+    r'  log "Applying the prod PriorityClass"\n'
+    r'  kubectl apply -f "\$K8S_DIR/overlays/prod/ingress/priority-class\.yaml"\n'
+    r"fi$"
+)
+
+
+@pytest.mark.parametrize(("script", "deploy"), DEPLOY_STEPS.items(), ids=list(DEPLOY_STEPS))
+def test_every_prod_deploy_script_applies_the_class_before_its_pods(script, deploy):
+    """A pod naming a missing class is refused, and a run from any phase, or after the teardown
+    deleted the class, can't count on an earlier phase or Flux having applied it."""
+    text = _read(K8S / "scripts" / script)
+    applied = re.search(APPLY_CLASS, text, re.M)
+    deployed = re.search(deploy, text, re.M)
+    assert applied, f"{script} doesn't apply the prod PriorityClass"
+    assert deployed, f"{script}: no deploy step matching {deploy!r}"
+    assert applied.start() < deployed.start(), f"{script} applies the class after its pods"
+
+
 @pytest.mark.parametrize(("kind", "name", "base", "overlays"), LONG_RUNNING, ids=_ids(LONG_RUNNING))
 def test_every_long_running_staging_container_sets_its_limits(kind, name, base, overlays):
     """The LimitRange's defaults are a fallback for short-lived pods, not a size for a server."""
@@ -114,9 +138,10 @@ def test_every_long_running_staging_container_sets_its_limits(kind, name, base, 
             assert key in values, f"staging {kind}/{name} {container}: no {key}"
 
 
-def test_the_staging_ingress_controller_sets_its_limits():
+def test_the_staging_ingress_controller_sets_its_requests_and_limits():
+    """The quota counts both, so a chart bump must not change them unseen."""
     sets = _helm_sets("staging")
-    for key in ("limits.cpu", "limits.memory"):
+    for key in KEYS:
         assert f"controller.resources.{key}" in sets
 
 
@@ -203,11 +228,7 @@ def _staging_ingress_pods(guards) -> list[tuple[str, int, dict[str, float]]]:
     """The chart's updateStrategy surges a second controller during an upgrade, and its
     admission-webhook hook Jobs, which set no resources, run one at a time."""
     sets = _helm_sets("staging")
-    controller = {
-        **CHART_CONTROLLER_REQUESTS,
-        "limits.cpu": sets["controller.resources.limits.cpu"],
-        "limits.memory": sets["controller.resources.limits.memory"],
-    }
+    controller = {key: sets[f"controller.resources.{key}"] for key in KEYS}
     return [
         ("controller", 2, _pod([controller], [], guards)),
         ("webhook hook", 1, _pod([{}], [], guards)),
@@ -220,7 +241,9 @@ def _staging_ingress_pods(guards) -> list[tuple[str, int, dict[str, float]]]:
     ids=[APP_NS, INGRESS_NS],
 )
 def test_staging_fits_under_its_quota(ns, pods):
-    """With room to spare for a rollout and a migration: a pod the quota refuses never starts."""
+    """Everything that can run at once, a rollout's surge pods and both Jobs included: a pod the
+    quota refuses never starts. A terminating pod still counts until it's gone, so a surge pod
+    beside both Jobs can wait out an old pod's grace period; its ReplicaSet retries it."""
     guards = _guards(ns)
     hard = guards[0]
     listed = pods(guards)

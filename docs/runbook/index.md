@@ -376,7 +376,8 @@ Prod's Postgres runs with `max_connections = 250`, a 1-CPU request, no CPU limit
 memory limit (`stateful/overlays/prod/postgresql.conf` and the base StatefulSet); staging's
 with 150, a 1-CPU limit and 1Gi (its overlay; the limit is for staging's quota). For prod the
 script first applies the `fmi-codes-prod` PriorityClass its StatefulSets name, since this
-phase runs before Flux applies it with the ingress overlay. The
+phase runs before Flux applies it with the ingress overlay (`deploy-app.sh` and
+`deploy-ingress.sh` do the same before their pods, so a run from any phase finds it). The
 backend's pools have to fit: each Gunicorn worker keeps up to `DB_POOL_MAX` connections (8,
 one per thread, in the backend ConfigMap), 4 workers a pod, and a rollout runs its surge pod
 (`maxSurge: 1`) on top of the old ones while one old pod is still draining (its 10 s
@@ -521,7 +522,8 @@ backend Service is named `backend` because the frontend image's `nginx.conf` pro
 `/api/` to `http://backend:5001` — the same image works under compose (where
 the `app` service carries a `backend` alias) and k8s with no rebuild.
 
-The overlay is applied as committed, so a manual migration Job still listed in it (a day or two
+For prod the script first applies the `fmi-codes-prod` PriorityClass, which both Deployments
+name. The overlay is applied as committed, so a manual migration Job still listed in it (a day or two
 after its run, until the **Clear migration Jobs** PR removes it) runs again: another backup on
 the PVC, another Slack post. Applied by `kubectl` rather than Flux, nothing prunes it; delete
 it with `kubectl -n <namespace> delete job db-migrate-<run>`
@@ -565,7 +567,9 @@ connection budget above).
 bash infra/k8s/scripts/deploy-ingress.sh   # ENV=prod|staging
 ```
 
-`helm upgrade --install`s the env's ingress-nginx controller and applies the Ingress. Path
+`helm upgrade --install`s the env's ingress-nginx controller and applies the Ingress (for prod
+it first applies the `fmi-codes-prod` PriorityClass, which the controller and its hook pods
+name). Path
 routing: `/api` → `backend:5001`, everything else → `frontend:80`. Security
 headers live in the `security-headers` ConfigMap wired into the controller via `add-headers`,
 so **every** response through the Ingress carries them.
@@ -1139,8 +1143,9 @@ kubectl delete namespace monitoring tailscale
 
 # Phase 4 — networking (prod's overlay includes cloudflared; its marker and Secret go with it,
 # so this cluster stops serving the tunnel). It also holds the fmi-codes-prod PriorityClass:
-# running pods keep their priority, and a new prod pod is refused until deploy-stateful.sh or
-# Flux applies the class again. Staging's tailnet quota goes with its namespace:
+# running pods keep their priority, and a new prod pod is refused until a prod deploy script
+# (deploy-stateful.sh, deploy-app.sh or deploy-ingress.sh) or Flux applies the class again.
+# Staging's tailnet quota goes with its namespace:
 kubectl -n fmi-codes delete configmap cloudflared-serving --ignore-not-found
 kubectl delete -k overlays/prod/ingress; kubectl delete -k overlays/staging/ingress
 kubectl -n fmi-codes delete secret cloudflared-tunnel --ignore-not-found

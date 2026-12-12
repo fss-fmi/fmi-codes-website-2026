@@ -1,5 +1,7 @@
 # Applied to every Job by target (the db-migrate Job, when one is rendered), so the name below is
-# a placeholder. A Job's pod template is immutable: a change here can't reach a rendered Job.
+# a placeholder. A Job's pod template is immutable, so merge a change here only while no prod
+# migrate Job is rendered (clear-migrate-job.sh first): on a live Job Flux's apply is refused and
+# the whole fmi-codes Kustomization fails.
 apiVersion: batch/v1
 kind: Job
 metadata:
