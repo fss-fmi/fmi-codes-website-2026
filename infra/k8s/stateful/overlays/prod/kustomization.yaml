@@ -7,6 +7,10 @@ resources:
 labels:
   - pairs:
       app.kubernetes.io/managed-by: deploy-stateful
+patches:
+  - path: priority-patch.yaml
+    target:
+      kind: StatefulSet
 configMapGenerator:
   - name: postgres-config
     files:

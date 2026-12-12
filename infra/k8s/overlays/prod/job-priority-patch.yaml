@@ -1,0 +1,10 @@
+# Applied to every Job by target (the db-migrate Job, when one is rendered), so the name below is
+# a placeholder. A Job's pod template is immutable: a change here can't reach a rendered Job.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: every-job
+spec:
+  template:
+    spec:
+      priorityClassName: fmi-codes-prod

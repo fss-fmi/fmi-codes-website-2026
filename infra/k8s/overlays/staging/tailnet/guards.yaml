@@ -1,0 +1,37 @@
+# The staging ingress-nginx controller shares the node with prod too (ADR-006): two controller
+# pods during an upgrade plus the chart's admission-webhook hook pod fit.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: staging-quota
+  namespace: ingress-nginx-staging
+  labels:
+    app.kubernetes.io/name: fmi-codes-staging-guards
+    app.kubernetes.io/part-of: fmi-codes-website-2026
+    app.kubernetes.io/managed-by: flux
+spec:
+  hard:
+    requests.cpu: 500m
+    requests.memory: 512Mi
+    limits.cpu: "3"
+    limits.memory: 1536Mi
+---
+# The chart's admission-webhook hook pods set no resources.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: staging-defaults
+  namespace: ingress-nginx-staging
+  labels:
+    app.kubernetes.io/name: fmi-codes-staging-guards
+    app.kubernetes.io/part-of: fmi-codes-website-2026
+    app.kubernetes.io/managed-by: flux
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 500m
+        memory: 256Mi
+      defaultRequest:
+        cpu: 50m
+        memory: 64Mi

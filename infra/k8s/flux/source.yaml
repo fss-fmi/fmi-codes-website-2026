@@ -103,8 +103,8 @@ spec:
     kind: GitRepository
     name: fmi-codes
   # Its own Kustomization because the Ingress must sit in ingress-nginx-staging, next to the
-  # controller Service it fronts. That namespace comes from deploy-ingress.sh, so this retries
-  # until the controller is installed.
+  # controller Service it fronts, with that namespace's quota and LimitRange. That namespace comes
+  # from deploy-ingress.sh, so this retries until the controller is installed.
   path: ./infra/k8s/overlays/staging/tailnet
   prune: true
   wait: false

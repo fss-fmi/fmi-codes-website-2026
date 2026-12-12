@@ -12,6 +12,10 @@ patches:
     target:
       kind: StatefulSet
       name: postgres
+  - path: redis-resources-patch.yaml
+    target:
+      kind: StatefulSet
+      name: redis-node
 configMapGenerator:
   - name: postgres-config
     files:

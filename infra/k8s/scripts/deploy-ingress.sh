@@ -18,7 +18,8 @@ case "$ENV" in
     # cloudflared's pods reach it, so the visitor's address is read from CF-Connecting-IP when
     # the peer is in the pod CIDR. use-forwarded-headers stays off: it would also trust a
     # client's X-Forwarded-Proto and X-Forwarded-Host.
-    # The CPU request keeps half a core reserved for proxying during the rush (#219).
+    # The CPU request keeps half a core reserved for proxying during the rush (#219). The
+    # PriorityClass comes from deploy-stateful.sh (Phase 2) and Flux.
     HELM_SET_ARGS=(
       --set "controller.config.add-headers=$NAMESPACE/$HEADERS_CONFIGMAP"
       --set "controller.config.allow-snippet-annotations=true"
@@ -28,6 +29,8 @@ case "$ENV" in
       --set "controller.config.proxy-real-ip-cidr=$POD_CIDR"
       --set "controller.service.type=ClusterIP"
       --set "controller.resources.requests.cpu=500m"
+      --set "controller.priorityClassName=fmi-codes-prod"
+      --set "controller.admissionWebhooks.patch.priorityClassName=fmi-codes-prod"
     )
     ;;
   staging)
@@ -35,7 +38,8 @@ case "$ENV" in
     INGRESS_NAMESPACE="${INGRESS_NAMESPACE:-ingress-nginx-staging}"
     INGRESS_RELEASE="${INGRESS_RELEASE:-ingress-nginx-staging}"
     # Reached only over the tailnet (overlays/staging/tailnet), so the controller binds no host
-    # ports: the Tailscale proxy holds the certificate.
+    # ports: the Tailscale proxy holds the certificate. The overlay also holds the namespace's
+    # quota, which counts the controller's limits (the chart's requests stay at 100m / 90Mi).
     TAILNET_OVERLAY="overlays/staging/tailnet"
     HELM_SET_ARGS=(
       --set "controller.config.add-headers=$NAMESPACE/$HEADERS_CONFIGMAP"
@@ -46,6 +50,8 @@ case "$ENV" in
       --set "controller.ingressClass=nginx-staging"
       --set "controller.electionID=ingress-nginx-staging-leader"
       --set "controller.service.type=ClusterIP"
+      --set "controller.resources.limits.cpu=1"
+      --set "controller.resources.limits.memory=512Mi"
     )
     ;;
   *)

@@ -1,0 +1,17 @@
+# Staging's ResourceQuota counts CPU limits, so every container sets one.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis-node
+spec:
+  template:
+    spec:
+      containers:
+        - name: redis
+          resources:
+            limits:
+              cpu: 500m
+        - name: sentinel
+          resources:
+            limits:
+              cpu: 250m

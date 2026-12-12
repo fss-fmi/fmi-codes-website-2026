@@ -66,6 +66,21 @@ Anything here that restarts something is done now, not on the day.
   kubectl -n ingress-nginx get deploy ingress-nginx-controller -o jsonpath='{.spec.template.spec.containers[0].resources.requests.cpu}{"\n"}'   # 500m
   ```
 
+- **Prod outranks staging, and staging is capped**
+  ([ADR-006](../adr/006-self-hosted-k3s-pull-based-gitops.md)). Flux gives the backend,
+  frontend and `cloudflared` the `fmi-codes-prod` PriorityClass; Postgres, Redis and the
+  ingress controller get it only from a re-run, which restarts them, so run both now:
+  `ENV=prod bash infra/k8s/scripts/deploy-stateful.sh` (restarts `postgres-0` and rolls Redis)
+  and `ENV=prod bash infra/k8s/scripts/deploy-ingress.sh` (rolls the controller). Then every
+  prod pod runs at 1000000 and staging's quota is at its everyday values (the load test
+  window's revert is merged):
+
+  ```bash
+  for ns in fmi-codes ingress-nginx; do kubectl -n $ns get pods -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority; done   # every PRIORITY 1000000
+  kubectl -n fmi-codes-staging get resourcequota staging-quota -o jsonpath='{.spec.hard}{"\n"}'
+  # {"limits.cpu":"10","limits.memory":"6Gi","requests.cpu":"2","requests.memory":"3Gi"}
+  ```
+
 - **Mail works.** Set prod's `MAIL_PASSWORD` (a Gmail app password for the account the backend
   sends from) with `ENV=prod bash infra/k8s/scripts/rotate-secret.sh MAIL_PASSWORD`, which
   restarts the backend. Registration is still closed, so send a test verification email from a
@@ -125,7 +140,9 @@ Anything here that restarts something is done now, not on the day.
   Keep the tab open, and log in again before the 3 days run out if the event outlasts them.
 - **Everyone is in place** with the role they hold ([During](#during)), 15 minutes before.
 - **Nothing is merging.** A merge to `main` rolls out staging on the same node, image pull
-  included, and takes CPU from prod. Hold merges until the rush is over. A **Clear migration
+  included. Staging's quota caps its CPU and prod's requests come first, but staging's
+  bursts and the pull's disk and network still come out of the headroom prod has during the
+  rush. Hold merges until the rush is over. A **Clear migration
   Jobs** PR, staging's or prod's, still merges by itself; it touches only `infra/`, so nothing
   is built or rolled out and Flux only prunes a finished migration Job. To hold even that, run
   `gh workflow disable "Clear migration Jobs"` before the rush and

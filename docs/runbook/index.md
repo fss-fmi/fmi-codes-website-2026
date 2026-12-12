@@ -30,8 +30,11 @@ infra/k8s/
   overlays/      per-env overlays layered on base
                    overlays/prod/     namespace fmi-codes, host fmicodes.com
                    overlays/prod/ingress/ prod's edge plus cloudflared, the Cloudflare Tunnel
-                   overlays/staging/  namespace fmi-codes-staging, any host, no TLS (Tailscale holds it)
-                   overlays/staging/tailnet/ staging's Tailscale Ingress (namespace ingress-nginx-staging)
+                                      and the fmi-codes-prod PriorityClass
+                   overlays/staging/  namespace fmi-codes-staging, any host, no TLS (Tailscale holds it),
+                                      its quota and LimitRange (guards.yaml)
+                   overlays/staging/tailnet/ staging's Tailscale Ingress, quota and LimitRange
+                                      (namespace ingress-nginx-staging)
   stateful/      Postgres + Redis Sentinel: base/, overlays/prod/, overlays/staging/ (applied by
                  deploy-stateful, never by Flux)
   secrets/       prod secrets, grafana-secret, alertmanager-slack, flux-relay-slack, cloudflared-tunnel,
@@ -60,8 +63,14 @@ design: staging mirrors prod so it catches problems before prod does. The except
 deliberate. Prod is sized for the registration rush: its backend runs 4 pods at 1 CPU
 requested and up to 3 (`overlays/prod/backend-capacity-patch.yaml`; staging 2 pods at 100m
 and 1, whole cores on both so staging gets prod's hash slots per core), its Postgres allows
-250 connections (staging 150) and its ingress controller requests 500m CPU. Staging
-multiplies every rate limit by 10 (`RATELIMIT_MULTIPLIER`). The two ingress controllers are
+250 connections (staging 150) and its ingress controller requests 500m CPU. Prod's pods run
+at the `fmi-codes-prod` PriorityClass, and `fmi-codes-staging` and `ingress-nginx-staging`
+each sit under a ResourceQuota (staging's app namespace: 2 CPU and 3Gi requested, 10 CPU and
+6Gi in limits) with a LimitRange that fills in a missing request or limit, so staging can't
+take the CPU and memory prod needs on the shared node
+([ADR-006](../adr/006-self-hosted-k3s-pull-based-gitops.md)). A staging pod past the quota is
+never created ([Cluster alerts](alerts.md)). Staging multiplies every rate limit by 10
+(`RATELIMIT_MULTIPLIER`). The two ingress controllers are
 fully independent, so a staging deploy never touches prod's routing or headers. Staging's
 Tailscale proxy forwards to the staging controller, not to the app, so staging still
 exercises prod's `security-headers` and `/api` routing
@@ -365,7 +374,9 @@ Helm releases are there ([Moving off the Bitnami charts](#moving-off-the-bitnami
 
 Prod's Postgres runs with `max_connections = 250`, a 1-CPU request, no CPU limit and a 2Gi
 memory limit (`stateful/overlays/prod/postgresql.conf` and the base StatefulSet); staging's
-with 150 and 1Gi (its overlay). The
+with 150, a 1-CPU limit and 1Gi (its overlay; the limit is for staging's quota). For prod the
+script first applies the `fmi-codes-prod` PriorityClass its StatefulSets name, since this
+phase runs before Flux applies it with the ingress overlay. The
 backend's pools have to fit: each Gunicorn worker keeps up to `DB_POOL_MAX` connections (8,
 one per thread, in the backend ConfigMap), 4 workers a pod, and a rollout runs its surge pod
 (`maxSurge: 1`) on top of the old ones while one old pod is still draining (its 10 s
@@ -1038,8 +1049,10 @@ after the run. To list them and restore one, mount the PVC in a throwaway pod:
 
 ```bash
 NS=fmi-codes   # or fmi-codes-staging
+# Prod's pods run at the prod PriorityClass; staging's at none.
+CLASS='"priorityClassName":"fmi-codes-prod",'; [ "$NS" = fmi-codes ] || CLASS=
 kubectl -n $NS run restore --rm -it --image=postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37 \
-  --overrides='{"spec":{"volumes":[{"name":"b","persistentVolumeClaim":{"claimName":"db-migration-backups"}}],"containers":[{"name":"restore","image":"postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37","stdin":true,"tty":true,"command":["bash"],"volumeMounts":[{"name":"b","mountPath":"/backups"}]}]}}'
+  --overrides='{"spec":{'"$CLASS"'"volumes":[{"name":"b","persistentVolumeClaim":{"claimName":"db-migration-backups"}}],"containers":[{"name":"restore","image":"postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37","stdin":true,"tty":true,"command":["bash"],"volumeMounts":[{"name":"b","mountPath":"/backups"}]}]}}'
 # inside the pod:
 ls -l /backups
 ```
@@ -1125,7 +1138,9 @@ helm -n tailscale uninstall tailscale-operator
 kubectl delete namespace monitoring tailscale
 
 # Phase 4 — networking (prod's overlay includes cloudflared; its marker and Secret go with it,
-# so this cluster stops serving the tunnel):
+# so this cluster stops serving the tunnel). It also holds the fmi-codes-prod PriorityClass:
+# running pods keep their priority, and a new prod pod is refused until deploy-stateful.sh or
+# Flux applies the class again. Staging's tailnet quota goes with its namespace:
 kubectl -n fmi-codes delete configmap cloudflared-serving --ignore-not-found
 kubectl delete -k overlays/prod/ingress; kubectl delete -k overlays/staging/ingress
 kubectl -n fmi-codes delete secret cloudflared-tunnel --ignore-not-found
