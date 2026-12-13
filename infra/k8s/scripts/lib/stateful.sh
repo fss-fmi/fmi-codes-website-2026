@@ -29,14 +29,24 @@ stateful_master_set() {
   sed -n 's/^MASTER_SET=//p' "$1/stateful/base/redis-lib.sh" | head -n 1
 }
 
-# $1 a log saved with kubectl logs --timestamps, $2 a UTC time such as 2026-12-13T00:00:00Z: the
-# lines stamped at or after $2, stamp removed. kubectl stamps in the node's own UTC offset, so the
-# stamps are compared as times, not as text.
+# $1 a log saved with kubectl logs --timestamps, $2 an RFC 3339 time such as
+# 2026-12-13T00:00:00.5Z: the lines stamped at or after $2, stamp removed. kubectl stamps in the
+# node's own UTC offset, so the stamps are compared as times (to the nanosecond), not as text.
+# Fails on a line without an RFC 3339 stamp, so a check built on the log can't pass on lines it
+# never saw, except a last line with no newline: a follower cut off mid-stamp leaves a fragment.
 stateful_log_since() {
-  local cutoff stamp line
-  cutoff="$(date -u -d "$2" +%s)" || return 1
-  while IFS= read -r line; do
-    stamp="$(date -u -d "${line%% *}" +%s 2>/dev/null)" || continue
-    [ "$stamp" -lt "$cutoff" ] || printf '%s\n' "${line#* }"
+  local cutoff stamp line ended shape='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
+  cutoff="$(date -u -d "$2" +%s%N)" || return 1
+  while :; do
+    if IFS= read -r line; then ended=1; else ended=0; [ -n "$line" ] || break; fi
+    stamp=""
+    if [[ "${line%% *}" =~ $shape ]]; then stamp="$(date -u -d "${line%% *}" +%s%N)"; fi
+    if [ -z "$stamp" ]; then
+      [ "$ended" = 0 ] && break
+      return 1
+    fi
+    line="${line#"${line%% *}"}"
+    [ "$stamp" -lt "$cutoff" ] || printf '%s\n' "${line# }"
+    [ "$ended" = 1 ] || break
   done < "$1"
 }

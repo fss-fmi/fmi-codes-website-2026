@@ -52,6 +52,19 @@ NO_BITNAMI = (ROOT / "infra", ROOT / ".github", ROOT / "tests" / "sentinel")
 needs_bash = pytest.mark.skipif(sys.platform == "win32", reason="runs bash scripts")
 
 
+def _has_gnu_date() -> bool:
+    """GNU date: -d reads an RFC 3339 time and %N gives its nanoseconds."""
+    if sys.platform == "win32" or not (shutil.which("date") and shutil.which("bash")):
+        return False
+    probe = ["date", "-u", "-d", "2026-01-01T00:00:00.5Z", "+%N"]
+    return subprocess.run(probe, capture_output=True, text=True).stdout.strip() == "500000000"
+
+
+needs_gnu_date = pytest.mark.skipif(
+    not _has_gnu_date(), reason="needs bash and GNU date (-d and %N)"
+)
+
+
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
@@ -816,31 +829,70 @@ def test_the_scripts_read_what_the_manifests_say(env):
         assert '. "$SCRIPT_DIR/lib/stateful.sh"' in _read(script_path), script_path.name
 
 
-@needs_bash
+def _log_since(log: Path, since: str):
+    return subprocess.run(
+        ["bash", "-c", '. "$1"; stateful_log_since "$2" "$3"', "_", str(STATEFUL_LIB), str(log)]
+        + [since],
+        capture_output=True,
+        text=True,
+    )
+
+
+@needs_gnu_date
 def test_the_roll_check_cuts_its_saved_logs_by_time_not_text(tmp_path):
     """kubectl logs --timestamps stamps in the node's own UTC offset, so a log saved before a
-    roll is cut at the roll's start (UTC) by comparing times. Compared as text, a +02:00 line
-    from before the cut sorts after it and an earlier roll's events would count."""
+    roll is cut at the roll's start by comparing times, to the nanosecond. Compared as text, a
+    +02:00 line from before the cut sorts after it and an earlier roll's events would count.
+    A stamp-only line comes out empty, and a last line with no newline still counts when its
+    stamp is whole."""
     log = tmp_path / "sentinel.log"
     log.write_text(
         "2026-12-13T01:45:37.900000000+02:00 # +switch-master from an earlier roll\n"
-        "2026-12-13T01:45:38.100000000+02:00 # +sdown slave in this roll\n"
-        "2026-12-12T23:45:37.999999999Z # a line just before the roll\n"
-        "2026-12-12T23:45:39.000000000Z # +switch-master in this roll\n",
+        "2026-12-13T01:45:38.600000000+02:00 # +sdown slave in this roll\n"
+        "2026-12-12T23:45:38.200000000Z # earlier in the same second as the cut\n"
+        "2026-12-12T23:45:39.000000000Z # +switch-master in this roll\n"
+        "2026-12-12T23:45:40.000000000Z\n"
+        "2026-12-12T23:45:41.000000000Z # +odown master, no newline",
         newline="\n",
     )
-    result = subprocess.run(
-        ["bash", "-c", '. "$1"; stateful_log_since "$2" "$3"', "_", str(STATEFUL_LIB), str(log)]
-        + ["2026-12-12T23:45:38Z"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    result = _log_since(log, "2026-12-12T23:45:38.500000000Z")
+    assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
         "# +sdown slave in this roll",
         "# +switch-master in this roll",
+        "",
+        "# +odown master, no newline",
     ]
-    assert "stateful_log_since" in _read(SCRIPTS / "test-stateful.sh")
+    roll_check = _read(SCRIPTS / "test-stateful.sh")
+    assert re.search(
+        r'old_log="\$\(stateful_log_since "\$logs/\$pod" "\$since"\)"[\s\\]*\|\| die', roll_check
+    )
+    assert re.search(r'since="\$\(date -u \+%Y-%m-%dT%H:%M:%S\.%NZ\)"', roll_check)
+
+
+@needs_gnu_date
+@pytest.mark.parametrize(
+    "line",
+    ["not-a-stamp # +odown master", "", "now # +odown master", "2026-12-12T23:45:4 # +odown"],
+    ids=["no-stamp", "blank", "word-date-reads", "cut-stamp"],
+)
+def test_the_roll_check_fails_on_a_saved_log_line_it_cannot_date(tmp_path, line):
+    """Skipping a line it can't date would let the roll check pass on lines it never saw. Only
+    an RFC 3339 stamp counts: `date -d` also reads a blank or a word such as `now`."""
+    log = tmp_path / "sentinel.log"
+    log.write_text(f"2026-12-12T23:45:39.000000000Z # +switch-master\n{line}\n", newline="\n")
+    assert _log_since(log, "2026-12-12T23:45:38Z").returncode != 0
+
+
+@needs_gnu_date
+def test_the_roll_check_skips_a_last_line_cut_off_mid_stamp(tmp_path):
+    """A follower killed mid-write can leave a fragment with no newline: it is skipped, not a
+    failure, so a healthy roll doesn't fail on it."""
+    log = tmp_path / "sentinel.log"
+    log.write_text("2026-12-12T23:45:39.000000000Z # +switch-master\n2026-12-13T01:4", newline="\n")
+    result = _log_since(log, "2026-12-12T23:45:38Z")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["# +switch-master"]
 
 
 KUBECTL_STUB = """#!/usr/bin/env bash
