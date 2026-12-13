@@ -142,14 +142,27 @@ all_nonempty() {
   for pod in "${NODES[@]}"; do [ -s "$1/$pod" ] || return 1; done
 }
 
+# $1 a pod, $2 the failure. Called from roll_and_check: prints the old sentinel's saved log and
+# the lines the check read (its logs and sentinel_log), so a red roll says why, then dies.
+roll_log_die() {
+  {
+    echo "--- the old sentinel's saved log in $1 (last 40 lines)"
+    tail -n 40 "$logs/$1"
+    echo "--- the lines the check read for $1 (last 60)"
+    printf '%s\n' "$sentinel_log" | tail -n 60
+  } >&2
+  die "$2"
+}
+
 # $1 the master before the roll. Restarts every pod in StatefulSet order, highest ordinal first,
 # as deploy-stateful.sh does after a template change. The master's pod has to hand over with no
 # sentinel seeing it down, and the roll has to leave both replicas linked to the new master
 # (none chained behind a replica, none unknown to a sentinel) with no write lost.
 roll_and_check() {
-  local old="$1" key="stateful-ci:roll-$1" since new pod sentinel_log logs followers=()
+  local old="$1" key="stateful-ci:roll-$1" since new pod sentinel_log old_log new_log switch_event logs followers=()
   write_via_sentinel "$old" "$key" 2 || die "a write before rolling with $old as master failed"
-  since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  # To the nanosecond, so a follower's line from earlier in the same second is cut too.
+  since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
   # kubectl logs reads only a pod's current container, so each old sentinel's log is followed
   # until the roll replaces its pod, or the sentinels restarted after the handover go unchecked.
   logs="$(mktemp -d)"
@@ -169,12 +182,23 @@ roll_and_check() {
   wait_for 120 "the roll left a replica unlinked, chained or unknown around $new" cluster_settled "$new"
   for pod in "${NODES[@]}"; do
     # The old sentinel's log, then the new one's: each pod has one of them up at the switch.
-    sentinel_log="$(awk -v since="$since" 'substr($1, 1, 19) "Z" >= since' "$logs/$pod"
-      kubectl -n "$NS" logs "$pod" -c sentinel --since-time="$since")"
-    grep -q '+switch-master' <<< "$sentinel_log" || die "the sentinel in $pod never switched masters in the roll"
+    old_log="$(stateful_log_since "$logs/$pod" "$since")" \
+      || die "the saved log of the old sentinel in $pod has a line it could not date"
+    new_log="$(kubectl -n "$NS" logs "$pod" -c sentinel --since-time="$since")" \
+      || die "could not read the log of the new sentinel in $pod"
+    sentinel_log="$old_log
+$new_log"
+    # The old master's own sentinel led the handover. It logs +switch-master only once the other
+    # replica has resynced, after its pod may already be stopping, so it shows its promotion of
+    # the new master instead, which it always logs before the handover counts as done.
+    switch_event='+switch-master'
+    [ "$pod" != "$old" ] || switch_event='+promoted-slave'
+    grep -q -- "$switch_event" <<< "$sentinel_log" \
+      || roll_log_die "$pod" "the sentinel in $pod never logged $switch_event in the roll"
     ! grep -q "+odown master $MASTER_SET" <<< "$sentinel_log" \
-      || die "the sentinel in $pod saw $old go down in the roll: it stopped without handing over"
-    ! grep -q -- '-failover-abort' <<< "$sentinel_log" || die "the sentinel in $pod aborted a failover in the roll"
+      || roll_log_die "$pod" "the sentinel in $pod saw $old go down in the roll: it stopped without handing over"
+    ! grep -q -- '-failover-abort' <<< "$sentinel_log" \
+      || roll_log_die "$pod" "the sentinel in $pod aborted a failover in the roll"
   done
   for pod in "${NODES[@]}"; do has_key "$pod" "$key" || die "$pod lost a write in the roll"; done
   write_via_sentinel "$new" "$key-after" 2 || die "a write after the roll did not reach both replicas"
